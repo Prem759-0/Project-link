@@ -1,0 +1,696 @@
+package dev.projectlink.prototype.state
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import dev.projectlink.prototype.protocol.PingPongProtocol
+import dev.projectlink.prototype.protocol.PrototypeMessage
+import dev.projectlink.prototype.protocol.TemporaryDeviceName
+import dev.projectlink.prototype.transport.DiscoveredPeer
+import dev.projectlink.prototype.transport.LocalTransport
+import dev.projectlink.prototype.transport.TransferStatus
+import dev.projectlink.prototype.transport.TransportAvailability
+import dev.projectlink.prototype.transport.TransportEvent
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Coordinates the temporary Nearby Connectivity prototype state machine.
+ *
+ * All trust is strictly session-scoped in memory. Nothing is saved to disk.
+ */
+class PrototypeViewModel(
+    private val transport: LocalTransport,
+    private val serviceId: String = DEFAULT_SERVICE_ID,
+    private val localDisplayName: String = TemporaryDeviceName.generate(),
+    private val connectionTimeoutMs: Long = DEFAULT_CONNECTION_TIMEOUT_MS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        PrototypeUiState(
+            localDisplayName = localDisplayName,
+            transportLabel = transport.transportLabel,
+            availability = transport.checkAvailability(),
+        )
+    )
+    val uiState: StateFlow<PrototypeUiState> = _uiState.asStateFlow()
+
+    private var connectionTimeoutJob: Job? = null
+    private val pendingPingTimes = mutableMapOf<Long, Long>()
+
+    init {
+        viewModelScope.launch {
+            transport.events.collect { event ->
+                handleTransportEvent(event)
+            }
+        }
+    }
+
+    fun refreshAvailability() {
+        val availability = transport.checkAvailability()
+        _uiState.update { state ->
+            state.copy(
+                availability = availability,
+                errorMessage = if (availability is TransportAvailability.Unavailable) {
+                    availability.reason
+                } else {
+                    state.errorMessage
+                },
+            )
+        }
+    }
+
+    fun updatePermissionStatus(status: PermissionStatus) {
+        _uiState.update { state ->
+            state.copy(
+                permissionStatus = status,
+                errorMessage = if (status is PermissionStatus.Denied) status.message else null,
+            )
+        }
+    }
+
+    fun startAdvertising() {
+        val availability = transport.checkAvailability()
+        if (availability is TransportAvailability.Unavailable) {
+            _uiState.update {
+                it.copy(
+                    availability = availability,
+                    errorMessage = "${availability.reason} ${availability.resolutionHint}",
+                    statusMessage = "Advertising unavailable.",
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null, statusMessage = "Starting advertising...") }
+            val result = transport.startAdvertising(localDisplayName, serviceId)
+            result.fold(
+                onSuccess = {
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                isAdvertising = true,
+                                statusMessage = "Advertising as $localDisplayName. Waiting for a nearby phone...",
+                                errorMessage = null,
+                            ),
+                            "Started advertising as $localDisplayName.",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                isAdvertising = false,
+                                statusMessage = "Advertising failed.",
+                                errorMessage = error.message ?: "Could not start advertising.",
+                            ),
+                            "Advertising failed: ${error.message ?: "unknown"}",
+                            isError = true,
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun stopAdvertising() {
+        viewModelScope.launch {
+            transport.stopAdvertising()
+            _uiState.update { state ->
+                appendLog(
+                    state.copy(
+                        isAdvertising = false,
+                        statusMessage = "Advertising stopped.",
+                    ),
+                    "Stopped advertising.",
+                )
+            }
+        }
+    }
+
+    fun startDiscovery() {
+        val availability = transport.checkAvailability()
+        if (availability is TransportAvailability.Unavailable) {
+            _uiState.update {
+                it.copy(
+                    availability = availability,
+                    errorMessage = "${availability.reason} ${availability.resolutionHint}",
+                    statusMessage = "Discovery unavailable.",
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    errorMessage = null,
+                    statusMessage = "Starting nearby discovery...",
+                )
+            }
+            val result = transport.startDiscovery(serviceId)
+            result.fold(
+                onSuccess = {
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                screen = PrototypeScreen.DISCOVERY,
+                                isDiscovering = true,
+                                discoveredPeers = emptyList(),
+                                statusMessage = "Scanning for nearby Project LINK prototypes...",
+                                errorMessage = null,
+                            ),
+                            "Started discovery.",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                isDiscovering = false,
+                                statusMessage = "Discovery failed.",
+                                errorMessage = error.message ?: "Could not start discovery.",
+                            ),
+                            "Discovery failed: ${error.message ?: "unknown"}",
+                            isError = true,
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun stopDiscovery(returnHome: Boolean = true) {
+        viewModelScope.launch {
+            transport.stopDiscovery()
+            cancelConnectionTimeout()
+            _uiState.update { state ->
+                val nextScreen = if (returnHome && state.screen == PrototypeScreen.DISCOVERY) {
+                    PrototypeScreen.HOME
+                } else {
+                    state.screen
+                }
+                appendLog(
+                    state.copy(
+                        screen = nextScreen,
+                        isDiscovering = false,
+                        requestingPeerId = null,
+                        discoveredPeers = emptyList(),
+                        statusMessage = "Discovery stopped.",
+                    ),
+                    "Stopped discovery.",
+                )
+            }
+        }
+    }
+
+    fun connectToPeer(peer: DiscoveredPeer) {
+        if (_uiState.value.requestingPeerId != null || _uiState.value.pendingAuthentication != null) {
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                appendLog(
+                    state.copy(
+                        requestingPeerId = peer.id,
+                        statusMessage = "Requesting connection to ${peer.displayName}...",
+                        errorMessage = null,
+                    ),
+                    "Requesting connection to ${peer.displayName}.",
+                )
+            }
+
+            startConnectionTimeout(peer.id, "Connection request timed out.")
+
+            val result = transport.requestConnection(localDisplayName, peer.id)
+            result.onFailure { error ->
+                cancelConnectionTimeout()
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            requestingPeerId = null,
+                            statusMessage = "Connection request failed.",
+                            errorMessage = error.message ?: "Could not request connection.",
+                        ),
+                        "Connection request failed: ${error.message ?: "unknown"}",
+                        isError = true,
+                    )
+                }
+            }
+        }
+    }
+
+    fun acceptPendingAuthentication() {
+        val pending = _uiState.value.pendingAuthentication ?: return
+        if (_uiState.value.localAcceptedAuth) return
+
+        viewModelScope.launch {
+            _uiState.update { state ->
+                appendLog(
+                    state.copy(
+                        localAcceptedAuth = true,
+                        statusMessage = "You accepted. Waiting for the other device to accept...",
+                        errorMessage = null,
+                    ),
+                    "Accepted digits ${pending.authToken}. Waiting for peer.",
+                )
+            }
+
+            // Refresh timeout while waiting for the second phone's explicit user action.
+            startConnectionTimeout(
+                pending.peerId,
+                "Timed out waiting for the other device to confirm."
+            )
+
+            val result = transport.acceptConnection(pending.peerId)
+            result.onFailure { error ->
+                cancelConnectionTimeout()
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                            pendingAuthentication = null,
+                            localAcceptedAuth = false,
+                            requestingPeerId = null,
+                            statusMessage = "Failed to accept connection.",
+                            errorMessage = error.message ?: "Accept failed.",
+                        ),
+                        "Accept failed: ${error.message ?: "unknown"}",
+                        isError = true,
+                    )
+                }
+            }
+        }
+    }
+
+    fun rejectPendingAuthentication() {
+        val pending = _uiState.value.pendingAuthentication ?: return
+        cancelConnectionTimeout()
+
+        viewModelScope.launch {
+            transport.rejectConnection(pending.peerId)
+            _uiState.update { state ->
+                appendLog(
+                    state.copy(
+                        screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                        pendingAuthentication = null,
+                        localAcceptedAuth = false,
+                        requestingPeerId = null,
+                        statusMessage = "Connection rejected locally.",
+                        errorMessage = null,
+                    ),
+                    "Rejected pending connection from ${pending.unverifiedDisplayName}.",
+                )
+            }
+        }
+    }
+
+    fun sendPing() {
+        val peer = _uiState.value.connectedPeer ?: return
+        val nextSequence = _uiState.value.lastPingSequence + 1L
+        val sentAt = clockMs()
+        val payload = try {
+            PingPongProtocol.encode(PrototypeMessage.Ping(sequence = nextSequence, sentAtEpochMs = sentAt))
+        } catch (ex: IllegalArgumentException) {
+            _uiState.update {
+                it.copy(errorMessage = ex.message ?: "Failed to encode PING.")
+            }
+            return
+        }
+
+        pendingPingTimes[nextSequence] = sentAt
+        viewModelScope.launch {
+            val result = transport.sendBytes(peer.peerId, payload)
+            result.fold(
+                onSuccess = {
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                lastPingSequence = nextSequence,
+                                statusMessage = "Sent PING #$nextSequence. Waiting for PONG...",
+                                errorMessage = null,
+                            ),
+                            "Sent PING #$nextSequence (${payload.size} bytes).",
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    pendingPingTimes.remove(nextSequence)
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                errorMessage = error.message ?: "Failed to send PING.",
+                                statusMessage = "PING failed.",
+                            ),
+                            "Failed to send PING #$nextSequence: ${error.message ?: "unknown"}",
+                            isError = true,
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun disconnect() {
+        val peerId = _uiState.value.connectedPeer?.peerId
+            ?: _uiState.value.pendingAuthentication?.peerId
+            ?: _uiState.value.requestingPeerId
+        cancelConnectionTimeout()
+        pendingPingTimes.clear()
+
+        viewModelScope.launch {
+            if (peerId != null) {
+                transport.disconnectFromPeer(peerId)
+            }
+            _uiState.update { state ->
+                appendLog(
+                    state.copy(
+                        screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                        connectedPeer = null,
+                        pendingAuthentication = null,
+                        localAcceptedAuth = false,
+                        requestingPeerId = null,
+                        lastPongSequence = null,
+                        lastPongRoundTripMs = null,
+                        statusMessage = "Disconnected. Temporary session cleared.",
+                        errorMessage = null,
+                    ),
+                    "Disconnected from temporary session.",
+                )
+            }
+        }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    override fun onCleared() {
+        cancelConnectionTimeout()
+        transport.release()
+        super.onCleared()
+    }
+
+    private fun handleTransportEvent(event: TransportEvent) {
+        when (event) {
+            is TransportEvent.PeerFound -> {
+                _uiState.update { state ->
+                    val updated = state.discoveredPeers
+                        .filterNot { it.id == event.peer.id } + event.peer
+                    appendLog(
+                        state.copy(
+                            discoveredPeers = updated,
+                            statusMessage = "Found ${updated.size} nearby device(s).",
+                        ),
+                        "Found peer: ${event.peer.displayName}",
+                    )
+                }
+            }
+
+            is TransportEvent.PeerLost -> {
+                _uiState.update { state ->
+                    val updated = state.discoveredPeers.filterNot { it.id == event.peerId }
+                    appendLog(
+                        state.copy(
+                            discoveredPeers = updated,
+                            requestingPeerId = if (state.requestingPeerId == event.peerId) null else state.requestingPeerId,
+                        ),
+                        "Peer left range.",
+                    )
+                }
+            }
+
+            is TransportEvent.ConnectionInitiated -> {
+                // Always move to Authentication screen for explicit human confirmation on BOTH devices.
+                startConnectionTimeout(
+                    event.authentication.peerId,
+                    "Authentication timed out before both devices accepted."
+                )
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            screen = PrototypeScreen.AUTHENTICATION,
+                            requestingPeerId = null,
+                            pendingAuthentication = event.authentication,
+                            localAcceptedAuth = false,
+                            statusMessage = "Compare the digits on both phones, then Accept or Reject.",
+                            errorMessage = null,
+                        ),
+                        "Connection initiated (${event.authentication.unverifiedDisplayName}, unverified). Digits: ${event.authentication.authToken}.",
+                    )
+                }
+            }
+
+            is TransportEvent.ConnectionEstablished -> {
+                cancelConnectionTimeout()
+                // Stop advertising/discovery during the active one-to-one test session.
+                viewModelScope.launch {
+                    transport.stopAdvertising()
+                    transport.stopDiscovery()
+                }
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            screen = PrototypeScreen.CONNECTED,
+                            isAdvertising = false,
+                            isDiscovering = false,
+                            requestingPeerId = null,
+                            pendingAuthentication = null,
+                            localAcceptedAuth = false,
+                            connectedPeer = event.peer,
+                            discoveredPeers = emptyList(),
+                            lastPongSequence = null,
+                            lastPongRoundTripMs = null,
+                            statusMessage = "Connected (temporary session). Not saved as a trusted device.",
+                            errorMessage = null,
+                        ),
+                        "Connected to ${event.peer.unverifiedDisplayName} (temporary session).",
+                    )
+                }
+            }
+
+            is TransportEvent.ConnectionRejected -> {
+                cancelConnectionTimeout()
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                            requestingPeerId = null,
+                            pendingAuthentication = null,
+                            localAcceptedAuth = false,
+                            statusMessage = event.detail,
+                            errorMessage = event.detail,
+                        ),
+                        event.detail,
+                        isError = true,
+                    )
+                }
+            }
+
+            is TransportEvent.ConnectionFailed -> {
+                cancelConnectionTimeout()
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                            requestingPeerId = null,
+                            pendingAuthentication = null,
+                            localAcceptedAuth = false,
+                            statusMessage = "Connection failed.",
+                            errorMessage = event.detail,
+                        ),
+                        event.detail,
+                        isError = true,
+                    )
+                }
+            }
+
+            is TransportEvent.Disconnected -> {
+                cancelConnectionTimeout()
+                pendingPingTimes.clear()
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(
+                            screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                            connectedPeer = null,
+                            pendingAuthentication = null,
+                            localAcceptedAuth = false,
+                            requestingPeerId = null,
+                            statusMessage = event.reason,
+                        ),
+                        event.reason,
+                    )
+                }
+            }
+
+            is TransportEvent.BytesReceived -> {
+                handleIncomingBytes(event.peerId, event.bytes)
+            }
+
+            is TransportEvent.PayloadTransferProgress -> {
+                if (event.status == TransferStatus.FAILURE || event.status == TransferStatus.CANCELED) {
+                    _uiState.update { state ->
+                        appendLog(
+                            state.copy(
+                                errorMessage = "Payload transfer ${event.status.name.lowercase()}.",
+                            ),
+                            "Payload #${event.payloadId} ${event.status.name.lowercase()}.",
+                            isError = true,
+                        )
+                    }
+                }
+            }
+
+            is TransportEvent.ErrorOccurred -> {
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(errorMessage = event.message),
+                        event.message,
+                        isError = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingBytes(peerId: String, bytes: ByteArray) {
+        val activePeer = _uiState.value.connectedPeer
+        if (activePeer == null || activePeer.peerId != peerId) {
+            _uiState.update { state ->
+                appendLog(
+                    state.copy(errorMessage = "Ignored payload from non-active peer."),
+                    "Rejected payload from non-active peer.",
+                    isError = true,
+                )
+            }
+            return
+        }
+
+        val decoded = PingPongProtocol.decode(bytes)
+        decoded.fold(
+            onSuccess = { message ->
+                when (message) {
+                    is PrototypeMessage.Ping -> {
+                        val pong = PrototypeMessage.Pong(
+                            sequence = message.sequence,
+                            echoedSentAtEpochMs = message.sentAtEpochMs,
+                            respondedAtEpochMs = clockMs(),
+                        )
+                        val pongBytes = PingPongProtocol.encode(pong)
+                        viewModelScope.launch {
+                            transport.sendBytes(peerId, pongBytes)
+                                .onSuccess {
+                                    _uiState.update { state ->
+                                        appendLog(
+                                            state.copy(
+                                                statusMessage = "Received PING #${message.sequence} and replied with PONG.",
+                                            ),
+                                            "Received PING #${message.sequence} -> sent PONG.",
+                                        )
+                                    }
+                                }
+                                .onFailure { error ->
+                                    _uiState.update { state ->
+                                        appendLog(
+                                            state.copy(
+                                                errorMessage = error.message ?: "Failed to reply with PONG.",
+                                            ),
+                                            "Failed to send PONG #${message.sequence}.",
+                                            isError = true,
+                                        )
+                                    }
+                                }
+                        }
+                    }
+
+                    is PrototypeMessage.Pong -> {
+                        val sentAt = pendingPingTimes.remove(message.sequence)
+                        val rtt = sentAt?.let { (clockMs() - it).coerceAtLeast(0L) }
+                        _uiState.update { state ->
+                            val rttText = rtt?.let { " (${it} ms)" } ?: ""
+                            appendLog(
+                                state.copy(
+                                    lastPongSequence = message.sequence,
+                                    lastPongRoundTripMs = rtt,
+                                    statusMessage = "Received PONG #${message.sequence}$rttText.",
+                                    errorMessage = null,
+                                ),
+                                "Received PONG #${message.sequence}$rttText.",
+                            )
+                        }
+                    }
+                }
+            },
+            onFailure = { error ->
+                _uiState.update { state ->
+                    appendLog(
+                        state.copy(errorMessage = "Rejected invalid message: ${error.message}"),
+                        "Rejected invalid message: ${error.message}",
+                        isError = true,
+                    )
+                }
+            }
+        )
+    }
+
+    private fun startConnectionTimeout(peerId: String, message: String) {
+        cancelConnectionTimeout()
+        connectionTimeoutJob = viewModelScope.launch {
+            delay(connectionTimeoutMs)
+            val state = _uiState.value
+            val matchesPending = state.pendingAuthentication?.peerId == peerId
+            val matchesRequest = state.requestingPeerId == peerId
+            if (matchesPending || matchesRequest) {
+                if (matchesPending) {
+                    transport.rejectConnection(peerId)
+                } else {
+                    transport.disconnectFromPeer(peerId)
+                }
+                _uiState.update { current ->
+                    appendLog(
+                        current.copy(
+                            screen = if (current.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
+                            requestingPeerId = null,
+                            pendingAuthentication = null,
+                            localAcceptedAuth = false,
+                            statusMessage = message,
+                            errorMessage = message,
+                        ),
+                        message,
+                        isError = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancelConnectionTimeout() {
+        connectionTimeoutJob?.cancel()
+        connectionTimeoutJob = null
+    }
+
+    private fun appendLog(
+        state: PrototypeUiState,
+        message: String,
+        isError: Boolean = false,
+    ): PrototypeUiState {
+        val next = (state.sessionLog + PrototypeLogEntry(clockMs(), message, isError))
+            .takeLast(MAX_LOG_ENTRIES)
+        return state.copy(sessionLog = next)
+    }
+
+    companion object {
+        const val DEFAULT_SERVICE_ID: String = "dev.projectlink.prototype.nearby"
+        const val DEFAULT_CONNECTION_TIMEOUT_MS: Long = 30_000L
+        private const val MAX_LOG_ENTRIES: Int = 25
+    }
+}

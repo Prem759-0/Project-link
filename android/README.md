@@ -1,0 +1,50 @@
+# Project LINK — Android Nearby Connectivity Prototype (Task 3.0)
+
+Status: **prototype implementation written; NOT yet compiled or tested on physical Android devices in this environment.**
+
+This module is a small proof-of-concept verifying whether two physical Android phones can:
+
+1. Discover each other via Google Nearby Connections (`Strategy.P2P_POINT_TO_POINT`) without internet access.
+2. Require explicit user confirmation on **both** devices after comparing `authenticationDigits`.
+3. Exchange strictly validated `PING`/`PONG` `BYTES` payloads (under 1 KB, well below Nearby's 32 KB limit).
+
+It is **NOT** the production pairing system, file-transfer engine, or permanent device-trust store.
+
+## Provisional SDK & Version Choices
+
+- `compileSdk = 35`, `targetSdk = 35`
+- **`minSdk = 26`** (**provisional prototype choice only** — NOT a final product decision; see [docs/AI_DECISION_LOG.md](../docs/AI_DECISION_LOG.md))
+- Pinned versions in [`gradle/libs.versions.toml`](gradle/libs.versions.toml) (no dynamic versions).
+
+## Opening & Building in Android Studio
+
+Because JDK 17+, Gradle, and the Android SDK were not installed in the authoring shell environment, generate the Gradle wrapper JAR (`gradle-wrapper.jar`) once via Android Studio or local Gradle before building:
+
+1. Open the `android/` directory in Android Studio (JDK 17+ and Android SDK 35 installed).
+2. Let Gradle sync, or run `gradle wrapper --gradle-version 8.10.2` inside `android/`.
+3. Run unit tests: `./gradlew testDebugUnitTest`
+4. Build debug APK: `./gradlew assembleDebug`
+5. Install onto two physical Android phones (USB debugging enabled).
+
+## Permissions Requested
+
+| Android Version | Runtime Permissions Requested Just-in-Time |
+| --- | --- |
+| Android 13–15+ (API 33+) | `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `NEARBY_WIFI_DEVICES` (`neverForLocation`) — **no location, camera, or mic** |
+| Android 12 / 12L (API 31–32) | `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `ACCESS_FINE_LOCATION` |
+| Android 8.0–11 (API 26–30) | `ACCESS_FINE_LOCATION` (`BLUETOOTH` / `BLUETOOTH_ADMIN` are install-time) |
+
+## Manual Two-Phone Physical Test Procedure
+
+*(None of these tests have been executed yet.)*
+
+1. **Offline setup:** Enable Airplane Mode on both phones, then re-enable **Wi-Fi** (disconnected from router internet) and **Bluetooth**. Confirm neither phone has internet.
+2. **Discovery:** On Phone A tap **Start Advertising**. On Phone B tap **Start Discovery**. Verify Phone A's non-identifying `LINK-Temp-XXXX` name appears on Phone B.
+3. **Connection request:** On Phone B tap **Connect**.
+4. **Matching authentication digits:** Verify Screen C appears on **both** phones showing the exact same 4-digit authentication token and warning that the remote device name is **UNVERIFIED**.
+5. **Mutual acceptance:** Tap **Accept** on Phone A only — verify Phone A waits and does **not** enter Connected. Tap **Accept** on Phone B — verify both enter Screen D (**Connected Session**).
+6. **PING/PONG:** Tap **Send PING** on Phone B. Verify Phone A logs `Received PING #1 -> sent PONG` and Phone B displays `PONG #1` with RTT in ms. Reverse direction and repeat.
+7. **Rejection:** Disconnect, initiate a new connection, tap **Reject** on Phone A (and separately on Phone B). Confirm neither enters Connected and both show rejection cleanly.
+8. **Disconnect & reconnect:** Tap **Disconnect** on one phone, verify both leave Connected, then repeat Advertising/Discovery -> Connect -> Accept -> PING/PONG.
+9. **Missing Google Play Services:** Install on a de-Googled/non-GMS device (or temporarily disable Google Play Services if safe on a test phone). Confirm Home clearly reports Play Services unavailable and disables Advertise/Discover without crashing.
+10. **Permission denial:** Clear app data or revoke Nearby permissions in Android Settings. Tap Advertise/Discover, tap **Deny**, confirm the app explains which capability is unavailable and does not crash or loop endlessly.
