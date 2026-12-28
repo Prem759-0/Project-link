@@ -1,10 +1,10 @@
 # Status
 
-- **Current phase:** Phase 0 — foundation and architecture
-- **Current task:** Task 1 — repository foundation and documentation
-- **Completed:** Repository inspected (`main`, MIT `LICENSE` only). Foundation folders and documents created and checked. No application features implemented.
-- **In progress:** None. Waiting for ChatGPT review of Task 1.
-- **Blockers:** None for documentation. Stack, pairing protocol, and Windows nearby connectivity are still open.
-- **Important risks:** Android and Windows connectivity differ by version and hardware. Nearby Connections depends on Google Play services. Remote access needs internet. A powered-off device cannot take live commands.
-- **Next task:** Founder sends this report to ChatGPT only. Do not start implementation, and do not assign Claude or Gemini, until that review says so.
-- **Last updated:** 2026-12-27
+- **Current phase:** Phase 1 preparation — persistent trusted-device pairing design (Task 3.3A)
+- **Current task:** Task 3.3A — codebase audit and persistent trusted-device pairing design (design only; no code implemented)
+- **Completed:** Task 3.0–3.1E Android Nearby Connections prototype (`feat/android-nearby-prototype`), real-device `8032` fix (`2814ba4`, CI run `52274896702`), and two-phone offline PING/PONG verification reported by founder. Drafted [PERSISTENT_TRUSTED_PAIRING_DESIGN.md](PERSISTENT_TRUSTED_PAIRING_DESIGN.md).
+- **In progress:** Waiting for Claude security review and ChatGPT architecture decisions on Task 3.3A before starting Task 3.3B.
+- **Blockers:** Claude security review of [PERSISTENT_TRUSTED_PAIRING_DESIGN.md](PERSISTENT_TRUSTED_PAIRING_DESIGN.md) and ChatGPT protocol decision (Option A vs Option B) must finish before Task 3.3B implementation.
+- **Important risks:** Nearby `rawAuthenticationToken` binding vs TLS 1.3 mTLS trade-off is unreviewed; Android 12+ D2D backup rules need explicit exclusion XML before persisting trust; Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
+- **Next task:** Route [PERSISTENT_TRUSTED_PAIRING_DESIGN.md](PERSISTENT_TRUSTED_PAIRING_DESIGN.md) to Claude for security review and to ChatGPT for decisions in Section 12. Do not implement Task 3.3B yet.
+- **Last updated:** 2026-12-28
