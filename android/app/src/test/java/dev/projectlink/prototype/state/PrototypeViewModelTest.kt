@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -77,19 +78,20 @@ class PrototypeViewModelTest {
     fun fullHappyPath_discoverAuthenticatePingPongDisconnectAndReconnect() = runTest(dispatcher) {
         val transport = FakeTransport()
         val vm = createViewModel(transport)
+        runCurrent()
 
         vm.startDiscovery()
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.DISCOVERY, vm.uiState.value.screen)
         assertTrue(vm.uiState.value.isDiscovering)
 
         val peer = DiscoveredPeer(id = "ep-1", displayName = "LINK-Temp-ABCD")
         transport.emit(TransportEvent.PeerFound(peer))
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(listOf(peer), vm.uiState.value.discoveredPeers)
 
         vm.connectToPeer(peer)
-        advanceUntilIdle()
+        runCurrent()
         assertEquals("ep-1", vm.uiState.value.requestingPeerId)
 
         // Nearby initiates authentication; VM must NOT auto-accept.
@@ -103,14 +105,14 @@ class PrototypeViewModelTest {
                 )
             )
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
         assertEquals("4829", vm.uiState.value.pendingAuthentication?.authToken)
         assertEquals(0, transport.acceptedPeers.size)
 
         // Local user explicitly accepts, waits for peer acceptance.
         vm.acceptPendingAuthentication()
-        advanceUntilIdle()
+        runCurrent()
         assertTrue(vm.uiState.value.localAcceptedAuth)
         assertEquals(listOf("ep-1"), transport.acceptedPeers)
         assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
@@ -121,12 +123,12 @@ class PrototypeViewModelTest {
                 ConnectedPeer(peerId = "ep-1", unverifiedDisplayName = "LINK-Temp-ABCD")
             )
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
 
         // Send PING and receive PONG with RTT.
         vm.sendPing()
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(1L, vm.uiState.value.lastPingSequence)
         val sentPing = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
         assertEquals(1L, sentPing.sequence)
@@ -140,14 +142,14 @@ class PrototypeViewModelTest {
             )
         )
         transport.emit(TransportEvent.BytesReceived(peerId = "ep-1", payloadId = 10L, bytes = pongBytes))
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(1L, vm.uiState.value.lastPongSequence)
         assertEquals(37L, vm.uiState.value.lastPongRoundTripMs)
 
         // Incoming PING gets automatic PONG reply.
         val incomingPing = PingPongProtocol.encode(PrototypeMessage.Ping(sequence = 9L, sentAtEpochMs = 500L))
         transport.emit(TransportEvent.BytesReceived(peerId = "ep-1", payloadId = 11L, bytes = incomingPing))
-        advanceUntilIdle()
+        runCurrent()
         val reply = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Pong
         assertEquals(9L, reply.sequence)
 
@@ -159,18 +161,18 @@ class PrototypeViewModelTest {
                 bytes = "LINKPROTO|1|SHELL|whoami".toByteArray(StandardCharsets.UTF_8),
             )
         )
-        advanceUntilIdle()
+        runCurrent()
         assertNotNull(vm.uiState.value.errorMessage)
 
         // Disconnect clears temporary session and allows starting discovery again.
         vm.disconnect()
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
         assertNull(vm.uiState.value.connectedPeer)
         assertEquals(listOf("ep-1"), transport.disconnectedPeers)
 
         vm.startDiscovery()
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.DISCOVERY, vm.uiState.value.screen)
     }
 
@@ -178,6 +180,7 @@ class PrototypeViewModelTest {
     fun localReject_callsRejectAndReturnsHome() = runTest(dispatcher) {
         val transport = FakeTransport()
         val vm = createViewModel(transport)
+        runCurrent()
 
         transport.emit(
             TransportEvent.ConnectionInitiated(
@@ -189,11 +192,11 @@ class PrototypeViewModelTest {
                 )
             )
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
 
         vm.rejectPendingAuthentication()
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(listOf("ep-2"), transport.rejectedPeers)
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
         assertNull(vm.uiState.value.pendingAuthentication)
@@ -203,6 +206,7 @@ class PrototypeViewModelTest {
     fun authenticationTimeout_rejectsAndShowsTimeoutError() = runTest(dispatcher) {
         val transport = FakeTransport()
         val vm = createViewModel(transport)
+        runCurrent()
 
         transport.emit(
             TransportEvent.ConnectionInitiated(
@@ -214,11 +218,11 @@ class PrototypeViewModelTest {
                 )
             )
         )
-        advanceUntilIdle()
+        runCurrent()
         assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
 
         advanceTimeBy(10_001L)
-        advanceUntilIdle()
+        runCurrent()
 
         assertEquals(listOf("ep-timeout"), transport.rejectedPeers)
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)

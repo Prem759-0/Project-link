@@ -91,7 +91,7 @@ jobs:
             echo ""
             echo "### JUnit Results"
             python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET
+          import glob, sys, xml.etree.ElementTree as ET
           files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml"))
           if not files:
               print("No JUnit XML files found.")
@@ -106,7 +106,13 @@ jobs:
                   skip = int(root.attrib.get("skipped", 0))
                   total_tests += tests; total_fail += fail; total_err += err; total_skip += skip
                   print(f"- `{name}`: {tests} run, {fail} failed, {err} errors, {skip} skipped")
-              print(f"\n**Total:** {total_tests} run, {total_tests - total_fail - total_err - total_skip} passed, {total_fail} failed, {total_err} errors, {total_skip} skipped")
+                  for tc in root.findall("testcase"):
+                      for bad in list(tc.findall("failure")) + list(tc.findall("error")):
+                          msg = (bad.attrib.get("message") or "").replace("\n", " ")[:300]
+                          sys.stdout.write(f"::error title=UnitTestFailed {tc.attrib.get('name')}::{name}.{tc.attrib.get('name')}: {msg}\n")
+              summary = f"Total: {total_tests} run, {total_tests - total_fail - total_err - total_skip} passed, {total_fail} failed, {total_err} errors, {total_skip} skipped"
+              print(f"\n**{summary}**")
+              print(f"::notice title=JUnit Summary::{summary}")
           PY
             echo ""
             echo "### Lint Summary"
@@ -123,12 +129,15 @@ jobs:
                   sev = issue.attrib.get("severity", "Unknown")
                   counts[sev] = counts.get(sev, 0) + 1
               print(f"Counts by severity: {counts}")
+              print(f"::notice title=Lint Summary::Counts by severity: {counts}")
               for issue in issues:
                   sev = issue.attrib.get("severity", "Unknown")
                   if sev in ("Error", "Fatal", "Warning"):
                       loc = issue.find("location")
                       loc_str = f"{loc.attrib.get('file','')}:{loc.attrib.get('line','')}" if loc is not None else ""
                       print(f"- [{sev}] `{issue.attrib.get('id')}`: {issue.attrib.get('message')} ({loc_str})")
+                      if sev in ("Error", "Fatal"):
+                          print(f"::error title=Lint {issue.attrib.get('id')}::{issue.attrib.get('message')} ({loc_str})")
           PY
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
