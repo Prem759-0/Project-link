@@ -171,6 +171,7 @@ class NearbyConnectionsAdapter(
                     )
                 }
                 ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
+                    knownEndpointNames.remove(endpointId)
                     _events.tryEmit(
                         TransportEvent.ConnectionRejected(
                             peerId = endpointId,
@@ -179,6 +180,7 @@ class NearbyConnectionsAdapter(
                     )
                 }
                 else -> {
+                    knownEndpointNames.remove(endpointId)
                     val label = ConnectionsStatusCodes.getStatusCodeString(code)
                     _events.tryEmit(
                         TransportEvent.ConnectionFailed(

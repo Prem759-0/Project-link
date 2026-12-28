@@ -1,13 +1,30 @@
 package dev.projectlink.prototype.state
 
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import dev.projectlink.prototype.identity.DefaultDeviceIdentityProvider
+import dev.projectlink.prototype.identity.IdentityBackendException
+import dev.projectlink.prototype.identity.IdentityKeyBackend
+import dev.projectlink.prototype.identity.LoadedKeyPair
+import dev.projectlink.prototype.identity.LocalIdentityBootstrap
 import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.DiscoveredPeer
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
+import dev.projectlink.prototype.transport.TransferStatus
 import dev.projectlink.prototype.transport.TransportAvailability
 import dev.projectlink.prototype.transport.TransportEvent
+import dev.projectlink.prototype.trust.LocalIdentityMetadata
+import dev.projectlink.prototype.trust.NewPendingPeerRequest
+import dev.projectlink.prototype.trust.RevocationReason
+import dev.projectlink.prototype.trust.TrustStatus
+import dev.projectlink.prototype.trust.TrustStoreWriteResult
+import dev.projectlink.prototype.trust.TrustedDeviceRecord
+import dev.projectlink.prototype.trust.TrustedDeviceStore
+import java.security.PrivateKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -229,14 +246,394 @@ class PrototypeViewModelTest {
         assertTrue(vm.uiState.value.errorMessage?.contains("timed out", ignoreCase = true) == true)
     }
 
+    // Scenario 1: Peer disappears during discovery (and cancels active connection request timeout).
+    @Test
+    fun peerLostDuringDiscovery_removesPeerAndCancelsPendingRequestTimeout() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        vm.startDiscovery()
+        runCurrent()
+        val peer = DiscoveredPeer(id = "ep-vanish", displayName = "LINK-Temp-GONE")
+        transport.emit(TransportEvent.PeerFound(peer))
+        runCurrent()
+        assertEquals(listOf(peer), vm.uiState.value.discoveredPeers)
+
+        vm.connectToPeer(peer)
+        runCurrent()
+        assertEquals("ep-vanish", vm.uiState.value.requestingPeerId)
+
+        transport.emit(TransportEvent.PeerLost("ep-vanish"))
+        runCurrent()
+        assertTrue(vm.uiState.value.discoveredPeers.isEmpty())
+        assertNull(vm.uiState.value.requestingPeerId)
+        assertTrue(vm.uiState.value.statusMessage.contains("disappeared", ignoreCase = true))
+
+        // Advancing past timeout must NOT emit a bogus disconnect or timeout error.
+        advanceTimeBy(15_000L)
+        runCurrent()
+        assertTrue(transport.disconnectedPeers.isEmpty())
+        assertNull(vm.uiState.value.errorMessage)
+    }
+
+    // Scenario 2: Connection fails before acceptance (and stale failure does not tear down active session).
+    @Test
+    fun connectionFailsBeforeAcceptance_returnsCleanlyAndIgnoresStaleFailure() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        vm.startDiscovery()
+        runCurrent()
+        val peer = DiscoveredPeer(id = "ep-fail", displayName = "LINK-Temp-FAIL")
+        transport.emit(TransportEvent.PeerFound(peer))
+        runCurrent()
+        vm.connectToPeer(peer)
+        runCurrent()
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-fail", "LINK-Temp-FAIL", "2222", isIncoming = false)
+            )
+        )
+        runCurrent()
+
+        // Failure before local accept.
+        transport.emit(TransportEvent.ConnectionFailed("ep-fail", "Radio link lost."))
+        runCurrent()
+        assertEquals(PrototypeScreen.DISCOVERY, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.pendingAuthentication)
+        assertEquals("Radio link lost.", vm.uiState.value.errorMessage)
+
+        // Start a new active session, then receive a stale failure from ep-fail.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-live", "LINK-Temp-LIVE", "3333", isIncoming = true)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-live", "LINK-Temp-LIVE")))
+        runCurrent()
+        assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
+
+        transport.emit(TransportEvent.ConnectionFailed("ep-fail", "Stale error"))
+        runCurrent()
+        assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
+        assertEquals("ep-live", vm.uiState.value.connectedPeer?.peerId)
+    }
+
+    // Scenario 4: Delayed ConnectionEstablished callback arriving after timeout must NOT enter CONNECTED.
+    @Test
+    fun delayedConnectionEstablishedAfterTimeout_isIgnoredAndDisconnected() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-late", "LINK-Temp-LATE", "5555", isIncoming = true)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+
+        advanceTimeBy(10_001L)
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertEquals(listOf("ep-late"), transport.rejectedPeers)
+
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-late", "LINK-Temp-LATE")))
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertEquals(listOf("ep-late"), transport.disconnectedPeers)
+    }
+
+    // Scenario 4b: Unconfirmed ConnectionEstablished without local user accept must NOT enter CONNECTED.
+    @Test
+    fun connectionEstablishedWithoutLocalAccept_isRejectedAndDisconnected() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-no-consent", "LINK-Temp-NO", "6666", isIncoming = true)
+            )
+        )
+        runCurrent()
+        assertFalse(vm.uiState.value.localAcceptedAuth)
+
+        transport.emit(
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-no-consent", "LINK-Temp-NO"))
+        )
+        runCurrent()
+        assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertEquals(listOf("ep-no-consent"), transport.disconnectedPeers)
+    }
+
+    // Scenario 5: Duplicate and competing connection callbacks must not disrupt active confirmation or session.
+    @Test
+    fun duplicateAndCompetingConnectionCallbacks_preserveStateAndRejectCompetitor() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        val peerA = PendingAuthentication("ep-a", "LINK-Temp-AAAA", "1111", isIncoming = true)
+        transport.emit(TransportEvent.ConnectionInitiated(peerA))
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        assertTrue(vm.uiState.value.localAcceptedAuth)
+
+        // Duplicate initiation for same peer must keep localAcceptedAuth = true.
+        transport.emit(TransportEvent.ConnectionInitiated(peerA))
+        runCurrent()
+        assertEquals("ep-a", vm.uiState.value.pendingAuthentication?.peerId)
+        assertTrue(vm.uiState.value.localAcceptedAuth)
+        assertTrue(transport.rejectedPeers.isEmpty())
+
+        // Competing initiation from peer B must be rejected without hijacking pending auth.
+        val peerB = PendingAuthentication("ep-b", "LINK-Temp-BBBB", "9999", isIncoming = true)
+        transport.emit(TransportEvent.ConnectionInitiated(peerB))
+        runCurrent()
+        assertEquals("ep-a", vm.uiState.value.pendingAuthentication?.peerId)
+        assertEquals(listOf("ep-b"), transport.rejectedPeers)
+
+        // Establish peer A, then verify duplicate established and competing initiation are handled safely.
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-a", "LINK-Temp-AAAA")))
+        runCurrent()
+        assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
+
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-a", "LINK-Temp-AAAA")))
+        runCurrent()
+        assertEquals("ep-a", vm.uiState.value.connectedPeer?.peerId)
+        assertTrue(transport.disconnectedPeers.isEmpty())
+
+        transport.emit(TransportEvent.ConnectionInitiated(peerB))
+        runCurrent()
+        assertEquals("ep-a", vm.uiState.value.connectedPeer?.peerId)
+        assertEquals(listOf("ep-b", "ep-b"), transport.rejectedPeers)
+    }
+
+    // Scenario 6 & 7: Peer disconnect during active session, stale disconnect ignored, stale payload rejected.
+    @Test
+    fun activePeerDisconnect_staleEventsAndStalePayloads_areIsolatedSafely() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        // Establish session with ep-1 and send PING #1.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-1", "LINK-Temp-ONE", "1010", isIncoming = true)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-1", "LINK-Temp-ONE")))
+        runCurrent()
+        vm.sendPing()
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPingSequence)
+
+        // Stale disconnect & transfer failure from unrelated old endpoint must be ignored.
+        transport.emit(TransportEvent.Disconnected("ep-old", "Old disconnect"))
+        transport.emit(
+            TransportEvent.PayloadTransferProgress(
+                peerId = "ep-old",
+                payloadId = 77L,
+                bytesTransferred = 0L,
+                totalBytes = 10L,
+                status = TransferStatus.FAILURE,
+            )
+        )
+        runCurrent()
+        assertEquals("ep-1", vm.uiState.value.connectedPeer?.peerId)
+        assertNull(vm.uiState.value.errorMessage)
+
+        // Active peer disconnects -> session clears and PING counter resets.
+        transport.emit(TransportEvent.Disconnected("ep-1", "Peer left range."))
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertEquals(0L, vm.uiState.value.lastPingSequence)
+        assertNull(vm.uiState.value.lastPongSequence)
+
+        // Start session 2 with ep-2.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-2", "LINK-Temp-TWO", "2020", isIncoming = false)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-2", "LINK-Temp-TWO")))
+        runCurrent()
+
+        val sentCountBefore = transport.sentPayloads.size
+        val stalePing = PingPongProtocol.encode(PrototypeMessage.Ping(sequence = 1L, sentAtEpochMs = 100L))
+        transport.emit(TransportEvent.BytesReceived("ep-1", payloadId = 99L, bytes = stalePing))
+        runCurrent()
+        // Stale payload from ep-1 must be rejected and produce no PONG reply.
+        assertEquals(sentCountBefore, transport.sentPayloads.size)
+        assertNotNull(vm.uiState.value.errorMessage)
+        assertEquals("ep-2", vm.uiState.value.connectedPeer?.peerId)
+    }
+
+    // Scenario 8: Disconnecting session 1 and starting session 2 resets sequence state and requires re-auth.
+    @Test
+    fun secondSessionAfterDisconnect_resetsSequenceCountersAndRequiresMutualAuth() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        // Session 1
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-s1", "LINK-Temp-S1", "4444", isIncoming = false)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-s1", "LINK-Temp-S1")))
+        runCurrent()
+        vm.sendPing()
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPingSequence)
+        val pong1 = PingPongProtocol.encode(PrototypeMessage.Pong(1L, 1_000L, 1_010L))
+        transport.emit(TransportEvent.BytesReceived("ep-s1", 1L, pong1))
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPongSequence)
+
+        vm.disconnect()
+        runCurrent()
+        assertEquals(0L, vm.uiState.value.lastPingSequence)
+        assertNull(vm.uiState.value.lastPongSequence)
+        assertNull(vm.uiState.value.lastPongRoundTripMs)
+
+        // Session 2 on same endpoint ID starts fresh at PING #1 with no leaked RTT.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-s1", "LINK-Temp-S1", "7777", isIncoming = true)
+            )
+        )
+        runCurrent()
+        assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
+        assertFalse(vm.uiState.value.localAcceptedAuth)
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-s1", "LINK-Temp-S1")))
+        runCurrent()
+
+        // Delayed PONG #1 arriving before any PING #1 in session 2 must have null RTT.
+        transport.emit(TransportEvent.BytesReceived("ep-s1", 2L, pong1))
+        runCurrent()
+        assertNull(vm.uiState.value.lastPongRoundTripMs)
+
+        vm.sendPing()
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPingSequence)
+        val sent = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        assertEquals(1L, sent.sequence)
+    }
+
+    // Scenario 9: Transport methods throwing exceptions are handled safely without crashing.
+    @Test
+    fun transportThrowingExceptions_updatesErrorStateWithoutCrashing() = runTest(dispatcher) {
+        val transport = FakeTransport(throwOnAvailability = true, throwOnOperations = true)
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        assertTrue(vm.uiState.value.availability is TransportAvailability.Unavailable)
+
+        transport.throwOnAvailability = false
+        vm.refreshAvailability()
+        assertTrue(vm.uiState.value.availability is TransportAvailability.Available)
+
+        vm.startAdvertising()
+        runCurrent()
+        assertFalse(vm.uiState.value.isAdvertising)
+        assertNotNull(vm.uiState.value.errorMessage)
+
+        vm.startDiscovery()
+        runCurrent()
+        assertFalse(vm.uiState.value.isDiscovering)
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNotNull(vm.uiState.value.errorMessage)
+
+        vm.connectToPeer(DiscoveredPeer("ep-throw", "LINK-Temp-ERR"))
+        runCurrent()
+        assertNull(vm.uiState.value.requestingPeerId)
+        assertNotNull(vm.uiState.value.errorMessage)
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-throw", "LINK-Temp-ERR", "8888", isIncoming = true)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.pendingAuthentication)
+        assertNotNull(vm.uiState.value.errorMessage)
+    }
+
+    // Scenario 10: ViewModel cleanup releases both transport and identity resources even if one throws.
+    @Test
+    fun viewModelCleanup_releasesBothIdentityAndTransportResources() = runTest(dispatcher) {
+        val transport = FakeTransport(throwOnRelease = true)
+        val store = CountingFakeStore()
+        val bootstrap = LocalIdentityBootstrap(
+            identityProvider = DefaultDeviceIdentityProvider(NoOpThrowingBackend()),
+            trustStore = store,
+            ioDispatcher = dispatcher,
+            ownsStore = true,
+        )
+
+        val viewModelStore = ViewModelStore()
+        val factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return PrototypeViewModel(
+                    transport = transport,
+                    serviceId = "dev.projectlink.test",
+                    localDisplayName = "LINK-Temp-CLEAN",
+                    connectionTimeoutMs = 10_000L,
+                    clockMs = { fakeClock },
+                    identityBootstrap = bootstrap,
+                ) as T
+            }
+        }
+        val vm = ViewModelProvider(viewModelStore, factory)[PrototypeViewModel::class.java]
+        runCurrent()
+        assertNotNull(vm.uiState.value.localIdentityState)
+
+        viewModelStore.clear()
+        assertEquals(1, transport.releaseCalls)
+        assertEquals(1, store.closeCalls)
+    }
+
     private class FakeTransport(
         private val availability: TransportAvailability = TransportAvailability.Available,
+        var throwOnAvailability: Boolean = false,
+        var throwOnOperations: Boolean = false,
+        var throwOnRelease: Boolean = false,
     ) : LocalTransport {
         override val transportLabel: String = "Fake Transport"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 32)
         override val events: Flow<TransportEvent> = _events
 
         var startAdvertisingCalls = 0
+        var releaseCalls = 0
         val acceptedPeers = mutableListOf<String>()
         val rejectedPeers = mutableListOf<String>()
         val disconnectedPeers = mutableListOf<String>()
@@ -246,41 +643,101 @@ class PrototypeViewModelTest {
             _events.emit(event)
         }
 
-        override fun checkAvailability(): TransportAvailability = availability
+        override fun checkAvailability(): TransportAvailability {
+            if (throwOnAvailability) throw IllegalStateException("Availability boom")
+            return availability
+        }
 
         override suspend fun startAdvertising(localDisplayName: String, serviceId: String): Result<Unit> {
             startAdvertisingCalls++
+            if (throwOnOperations) throw IllegalStateException("Advertise boom")
             return Result.success(Unit)
         }
 
-        override suspend fun stopAdvertising() = Unit
+        override suspend fun stopAdvertising() {
+            if (throwOnOperations) throw IllegalStateException("Stop advertise boom")
+        }
 
-        override suspend fun startDiscovery(serviceId: String): Result<Unit> = Result.success(Unit)
+        override suspend fun startDiscovery(serviceId: String): Result<Unit> {
+            if (throwOnOperations) throw IllegalStateException("Discover boom")
+            return Result.success(Unit)
+        }
 
-        override suspend fun stopDiscovery() = Unit
+        override suspend fun stopDiscovery() {
+            if (throwOnOperations) throw IllegalStateException("Stop discover boom")
+        }
 
-        override suspend fun requestConnection(localDisplayName: String, peerId: String): Result<Unit> =
-            Result.success(Unit)
+        override suspend fun requestConnection(localDisplayName: String, peerId: String): Result<Unit> {
+            if (throwOnOperations) throw IllegalStateException("Request boom")
+            return Result.success(Unit)
+        }
 
         override suspend fun acceptConnection(peerId: String): Result<Unit> {
+            if (throwOnOperations) throw IllegalStateException("Accept boom")
             acceptedPeers.add(peerId)
             return Result.success(Unit)
         }
 
         override suspend fun rejectConnection(peerId: String): Result<Unit> {
+            if (throwOnOperations) throw IllegalStateException("Reject boom")
             rejectedPeers.add(peerId)
             return Result.success(Unit)
         }
 
         override suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long> {
+            if (throwOnOperations) throw IllegalStateException("Send boom")
             sentPayloads.add(bytes)
             return Result.success(sentPayloads.size.toLong())
         }
 
         override suspend fun disconnectFromPeer(peerId: String) {
+            if (throwOnOperations) throw IllegalStateException("Disconnect boom")
             disconnectedPeers.add(peerId)
         }
 
-        override fun release() = Unit
+        override fun release() {
+            releaseCalls++
+            if (throwOnRelease) throw IllegalStateException("Release boom")
+        }
+    }
+
+    private class CountingFakeStore : TrustedDeviceStore {
+        var closeCalls = 0
+        override fun getLocalIdentityMetadata(): LocalIdentityMetadata? = null
+        override fun saveInitialLocalIdentityMetadata(metadata: LocalIdentityMetadata): Result<Unit> =
+            Result.failure(IllegalStateException("Unused"))
+        override fun getByFingerprint(fingerprintHex: String): TrustedDeviceRecord? = null
+        override fun getByDeviceId(deviceId: String): TrustedDeviceRecord? = null
+        override fun listByStatus(status: TrustStatus): List<TrustedDeviceRecord> = emptyList()
+        override fun listAll(): List<TrustedDeviceRecord> = emptyList()
+        override fun insertPendingPeer(request: NewPendingPeerRequest): TrustStoreWriteResult =
+            TrustStoreWriteResult.OperationBlocked("Unused")
+        override fun revokePeer(
+            fingerprintHex: String,
+            reason: RevocationReason,
+            revokedAtEpochMs: Long,
+        ): TrustStoreWriteResult = TrustStoreWriteResult.OperationBlocked("Unused")
+        override fun renameDisplayLabel(fingerprintHex: String, newLabel: String): TrustStoreWriteResult =
+            TrustStoreWriteResult.OperationBlocked("Unused")
+        override fun forgetDisplayLabel(fingerprintHex: String): TrustStoreWriteResult =
+            TrustStoreWriteResult.OperationBlocked("Unused")
+        override fun deletePendingPeer(fingerprintHex: String): TrustStoreWriteResult =
+            TrustStoreWriteResult.OperationBlocked("Unused")
+        override fun updateLastSeen(fingerprintHex: String, epochMs: Long): TrustStoreWriteResult =
+            TrustStoreWriteResult.OperationBlocked("Unused")
+        override fun close() {
+            closeCalls++
+        }
+    }
+
+    private class NoOpThrowingBackend : IdentityKeyBackend {
+        override val supportsStrongBox: Boolean = false
+        override fun loadExisting(alias: String): LoadedKeyPair? =
+            throw IdentityBackendException.TemporarilyUnavailable("Simulated keystore busy")
+        override fun generateP256KeyPair(alias: String, useStrongBox: Boolean): LoadedKeyPair =
+            throw IdentityBackendException.TemporarilyUnavailable("Simulated keystore busy")
+        override fun deleteKey(alias: String) = Unit
+        override fun signSha256WithEcdsa(privateKey: PrivateKey, data: ByteArray): ByteArray =
+            throw IdentityBackendException.TemporarilyUnavailable("Unused")
     }
 }
