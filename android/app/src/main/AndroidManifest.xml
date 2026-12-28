@@ -2,6 +2,21 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!--
+        Nearby Connections permissions aligned with Google's official documentation:
+        https://developers.google.com/nearby/connections/android/get-started
+        Note: Android 17 (API 37) ACCESS_LOCAL_NETWORK is intentionally NOT added while
+        targetSdk = 35; see android/README.md for future target SDK / LAN considerations.
+    -->
+
+    <!-- Wi-Fi state permissions capped at API 32 (Android 12L) per official Nearby guidance. -->
+    <uses-permission
+        android:name="android.permission.ACCESS_WIFI_STATE"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.CHANGE_WIFI_STATE"
+        android:maxSdkVersion="32" />
+
     <!-- Legacy Bluetooth permissions (Android 11 / API 30 and lower). -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"
@@ -10,35 +25,37 @@
         android:name="android.permission.BLUETOOTH_ADMIN"
         android:maxSdkVersion="30" />
 
-    <!-- Wi-Fi state permissions required by Nearby Connections. -->
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
-
     <!--
-        Location permissions are strictly capped at API 32 (Android 12L).
-        On Android 13+ (API 33+), Nearby Connections uses NEARBY_WIFI_DEVICES and
-        BLUETOOTH_* with neverForLocation, so location is NOT requested at runtime.
+        Location permissions are strictly capped at API 32 (Android 12L):
+        - API 26-28: ACCESS_COARSE_LOCATION only.
+        - API 29-32: ACCESS_COARSE_LOCATION and ACCESS_FINE_LOCATION.
+        - API 33+: Location is NOT requested at runtime.
     -->
     <uses-permission
         android:name="android.permission.ACCESS_COARSE_LOCATION"
         android:maxSdkVersion="32" />
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:minSdkVersion="29"
         android:maxSdkVersion="32" />
 
     <!-- Modern Bluetooth runtime permissions (Android 12+ / API 31+). -->
     <uses-permission
-        android:name="android.permission.BLUETOOTH_ADVERTISE" />
+        android:name="android.permission.BLUETOOTH_ADVERTISE"
+        android:minSdkVersion="31" />
     <uses-permission
-        android:name="android.permission.BLUETOOTH_CONNECT" />
+        android:name="android.permission.BLUETOOTH_CONNECT"
+        android:minSdkVersion="31" />
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
+        android:minSdkVersion="31"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
 
     <!-- Modern Wi-Fi discovery runtime permission (Android 13+ / API 33+). -->
     <uses-permission
         android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:minSdkVersion="33"
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="tiramisu" />
 

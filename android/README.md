@@ -28,11 +28,20 @@ Because JDK 17+, Gradle, and the Android SDK were not installed in the authoring
 
 ## Permissions Requested
 
+Aligned with Google's official Nearby Connections setup documentation (`https://developers.google.com/nearby/connections/android/get-started`):
+
 | Android Version | Runtime Permissions Requested Just-in-Time |
 | --- | --- |
 | Android 13–15+ (API 33+) | `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `NEARBY_WIFI_DEVICES` (`neverForLocation`) — **no location, camera, or mic** |
-| Android 12 / 12L (API 31–32) | `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `ACCESS_FINE_LOCATION` |
-| Android 8.0–11 (API 26–30) | `ACCESS_FINE_LOCATION` (`BLUETOOTH` / `BLUETOOTH_ADMIN` are install-time) |
+| Android 12 / 12L (API 31–32) | `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`, `ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION` |
+| Android 10–11 (API 29–30) | `ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION` (`BLUETOOTH` / `BLUETOOTH_ADMIN` are install-time) |
+| Android 8.0–9 (API 26–28) | `ACCESS_COARSE_LOCATION` only (`BLUETOOTH` / `BLUETOOTH_ADMIN` are install-time) |
+
+`ACCESS_WIFI_STATE` and `CHANGE_WIFI_STATE` are capped at `maxSdkVersion="32"` in the manifest. `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, and `BLUETOOTH_CONNECT` carry `minSdkVersion="31"`. `NEARBY_WIFI_DEVICES` carries `minSdkVersion="33"`.
+
+### Future Android 17 (API 37) Consideration
+
+Google's current Nearby Connections documentation also lists `android.permission.ACCESS_LOCAL_NETWORK` with `android:minSdkVersion="37"`. Because this prototype targets **SDK 35**, `ACCESS_LOCAL_NETWORK` is intentionally **not** declared yet. Re-evaluate it when bumping `targetSdk` to 37 or when adding a direct LAN/TLS transport that uses local-network sockets on Android 17+.
 
 ## Manual Two-Phone Physical Test Procedure
 

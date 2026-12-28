@@ -9,12 +9,17 @@ import androidx.core.content.ContextCompat
 /**
  * Version-aware runtime permission helper for Google Nearby Connections.
  *
- * Strictly requests only permissions needed by the current Android API level:
+ * Strictly aligned with Google's official Nearby Connections setup documentation:
+ * https://developers.google.com/nearby/connections/android/get-started
+ *
  * - API 33+ (Android 13-15+): BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT,
  *   and NEARBY_WIFI_DEVICES. Does NOT request location, camera, or microphone.
  * - API 31-32 (Android 12/12L): BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT,
- *   plus ACCESS_FINE_LOCATION (NEARBY_WIFI_DEVICES did not exist yet).
- * - API 26-30 (Android 8.0-11): ACCESS_FINE_LOCATION (legacy Bluetooth permissions are install-time).
+ *   ACCESS_COARSE_LOCATION, and ACCESS_FINE_LOCATION.
+ * - API 29-30 (Android 10-11): ACCESS_COARSE_LOCATION and ACCESS_FINE_LOCATION
+ *   (legacy BLUETOOTH / BLUETOOTH_ADMIN are install-time).
+ * - API 26-28 (Android 8.0-9): ACCESS_COARSE_LOCATION only
+ *   (legacy BLUETOOTH / BLUETOOTH_ADMIN are install-time).
  */
 object NearbyPermissionHelper {
 
@@ -30,10 +35,15 @@ object NearbyPermissionHelper {
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_ADVERTISE,
                 Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            )
+            sdkInt >= Build.VERSION_CODES.Q -> listOf(
+                Manifest.permission.ACCESS_COARSE_LOCATION,
                 Manifest.permission.ACCESS_FINE_LOCATION,
             )
             else -> listOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
             )
         }
     }
@@ -68,11 +78,17 @@ object NearbyPermissionHelper {
                 Manifest.permission.BLUETOOTH_ADVERTISE -> "Bluetooth advertising (be visible to nearby phones)"
                 Manifest.permission.BLUETOOTH_CONNECT -> "Bluetooth connect (open peer link)"
                 Manifest.permission.NEARBY_WIFI_DEVICES -> "Nearby Wi-Fi devices (local offline link)"
+                Manifest.permission.ACCESS_COARSE_LOCATION ->
+                    if (sdkInt <= Build.VERSION_CODES.P) {
+                        "Approximate location (required by Android 8-9 for Nearby discovery)"
+                    } else {
+                        "Approximate location (required by Android 10-12 for Nearby discovery)"
+                    }
                 Manifest.permission.ACCESS_FINE_LOCATION ->
                     if (sdkInt in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2) {
-                        "Location (required by Android 12 for Nearby Wi-Fi/BLE discovery)"
+                        "Precise location (required by Android 12 for Nearby Wi-Fi/BLE discovery)"
                     } else {
-                        "Location (required by Android 11 and lower for Nearby discovery)"
+                        "Precise location (required by Android 10-11 for Nearby discovery)"
                     }
                 else -> permission.substringAfterLast('.')
             }

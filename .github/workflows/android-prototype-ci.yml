@@ -1,0 +1,173 @@
+name: Android Prototype CI
+
+on:
+  push:
+    branches:
+      - feat/android-nearby-prototype
+    paths:
+      - "android/**"
+      - ".github/workflows/android-prototype-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - ".github/workflows/android-prototype-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-build-and-test:
+    name: Build, Unit Test & Lint (Android Prototype)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify Java version
+        run: java -version
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses and install required packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          echo "=== Installed Android SDK Packages ==="
+          sdkmanager --list_installed
+
+      - name: Set up Gradle 8.10.2 (basic open-source caching)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.10.2"
+          cache-provider: basic
+
+      - name: Verify Gradle version
+        run: gradle --version
+
+      - name: Generate genuine Gradle 8.10.2 wrapper
+        working-directory: android
+        run: |
+          set -euo pipefail
+          gradle wrapper --gradle-version 8.10.2 --distribution-type bin
+          chmod +x gradlew
+          echo "=== Verified Gradle Wrapper Files ==="
+          ls -la gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties
+          cat gradle/wrapper/gradle-wrapper.properties
+
+      - name: Build, run unit tests, and run lint via wrapper
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace clean testDebugUnitTest assembleDebug lintDebug
+
+      - name: Summarize test, lint, and APK results
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Android Prototype CI Summary"
+            echo ""
+            echo "### Debug APK"
+            if [ -d "android/app/build/outputs/apk/debug" ]; then
+              ls -lh android/app/build/outputs/apk/debug/
+            else
+              echo "No debug APK produced."
+            fi
+            echo ""
+            echo "### JUnit Results"
+            python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          if not files:
+              print("No JUnit XML files found.")
+          else:
+              total_tests = total_fail = total_err = total_skip = 0
+              for f in files:
+                  root = ET.parse(f).getroot()
+                  name = root.attrib.get("name", f)
+                  tests = int(root.attrib.get("tests", 0))
+                  fail = int(root.attrib.get("failures", 0))
+                  err = int(root.attrib.get("errors", 0))
+                  skip = int(root.attrib.get("skipped", 0))
+                  total_tests += tests; total_fail += fail; total_err += err; total_skip += skip
+                  print(f"- `{name}`: {tests} run, {fail} failed, {err} errors, {skip} skipped")
+              print(f"\n**Total:** {total_tests} run, {total_tests - total_fail - total_err - total_skip} passed, {total_fail} failed, {total_err} errors, {total_skip} skipped")
+          PY
+            echo ""
+            echo "### Lint Summary"
+            python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          path = "android/app/build/reports/lint-results-debug.xml"
+          if not os.path.exists(path):
+              print("No lint XML report found.")
+          else:
+              root = ET.parse(path).getroot()
+              issues = root.findall("issue")
+              counts = {}
+              for issue in issues:
+                  sev = issue.attrib.get("severity", "Unknown")
+                  counts[sev] = counts.get(sev, 0) + 1
+              print(f"Counts by severity: {counts}")
+              for issue in issues:
+                  sev = issue.attrib.get("severity", "Unknown")
+                  if sev in ("Error", "Fatal", "Warning"):
+                      loc = issue.find("location")
+                      loc_str = f"{loc.attrib.get('file','')}:{loc.attrib.get('line','')}" if loc is not None else ""
+                      print(f"- [{sev}] `{issue.attrib.get('id')}`: {issue.attrib.get('message')} ({loc_str})")
+          PY
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug APK artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-prototype-debug-apk
+          path: android/app/build/outputs/apk/debug/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload Gradle wrapper artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-gradle-wrapper
+          path: |
+            android/gradlew
+            android/gradlew.bat
+            android/gradle/wrapper/gradle-wrapper.jar
+            android/gradle/wrapper/gradle-wrapper.properties
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload JUnit test results artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-junit-test-results
+          path: android/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload test and lint reports artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-test-and-lint-reports
+          path: android/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
