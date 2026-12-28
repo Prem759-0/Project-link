@@ -1,6 +1,6 @@
 # Project LINK — Android Nearby Connectivity Prototype (Task 3.0)
 
-Status: **Android prototype compiles and its unit tests/lint run pass on GitHub Actions; physical two-phone testing is still pending.**
+Status: **Android prototype compiles and passes JVM unit tests, API 35 AOSP emulator instrumentation tests, lint, and APK permission validation on GitHub Actions (baseline `d5d9ade`, CI run `52300554285`). Task 3.3C integrates each phone's persistent local LINK device identity (`This Device` card) without implementing peer pairing.**
 
 This module is a small proof-of-concept verifying whether two physical Android phones can:
 
@@ -51,9 +51,29 @@ Aligned with Google's official Nearby Connections setup documentation (`https://
 
 Google's current Nearby Connections documentation also lists `android.permission.ACCESS_LOCAL_NETWORK` with `android:minSdkVersion="37"`. Because this prototype targets **SDK 35**, `ACCESS_LOCAL_NETWORK` is intentionally **not** declared yet. Re-evaluate it when bumping `targetSdk` to 37 or when adding a direct LAN/TLS transport that uses local-network sockets on Android 17+.
 
-## Manual Two-Phone Physical Test Procedure
+## Local Device Identity (Task 3.3C)
 
-*(None of these tests have been executed yet.)*
+Each installation now bootstraps its own persistent P-256 (`secp256r1`) device identity via `LocalIdentityBootstrap` off the main thread (`Dispatchers.IO`):
+
+- Private key stays non-exportable inside **Android Keystore** (`dev.projectlink.identity.device_key.v1`).
+- Public metadata only (`device_id`, fingerprint, canonical SPKI DER, alias, security level, creation timestamp) is stored in `SQLiteOpenHelper` inside credential-protected `noBackupFilesDir/project_link_trust/`.
+- Subsequent launches reuse the existing identity and verify consistency across `device_id`, fingerprint, SPKI DER bytes, and keystore alias.
+- Fails closed without silently regenerating or overwriting on missing/invalidated keys, transient Keystore failures, database errors, or metadata mismatches.
+- Home displays a **This Device** card with status, shortened `dev_…` ID, honest `KeySecurityLevel`, created vs reused state, and error notice. No private keys, full SPKI bytes, or secrets are displayed.
+- Zero trusted peers are created automatically. Persistent trusted pairing and QR pairing remain **PROPOSED — NOT YET SECURITY-APPROVED** and are not implemented.
+
+## Field-Test Status & Manual Two-Phone Physical Test Procedure
+
+### Founder-Reported Two-Phone Test
+
+- **Reported passing:** Both physical phones connected via Nearby Connections, matched authentication digits **`7442`**, and exchanged `PING`/`PONG` in **both directions**.
+- **NOT established by that single report (still verify explicitly):**
+  - Offline / airplane-mode verification (internet fully disabled, only local Wi-Fi + Bluetooth radios enabled).
+  - Disconnect and reconnect cycle verification.
+  - Persistent trusted pairing (not implemented yet).
+  - Task 3.3C "This Device" identity persistence/reuse and `KeySecurityLevel` display on real phones.
+
+### Manual Two-Phone Verification Checklist
 
 1. **Offline setup:** Enable Airplane Mode on both phones, then re-enable **Wi-Fi** (disconnected from router internet) and **Bluetooth**. Confirm neither phone has internet.
 2. **Discovery:** On Phone A tap **Start Advertising**. On Phone B tap **Start Discovery**. Verify Phone A's non-identifying `LINK-Temp-XXXX` name appears on Phone B.

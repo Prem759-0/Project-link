@@ -17,8 +17,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.projectlink.prototype.identity.KeySecurityLevel
+import dev.projectlink.prototype.identity.LocalIdentityUiState
 import dev.projectlink.prototype.state.PermissionStatus
 import dev.projectlink.prototype.state.PrototypeUiState
 import dev.projectlink.prototype.transport.TransportAvailability
@@ -57,6 +60,8 @@ fun HomeScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+
+        ThisDeviceIdentityCard(identityState = state.localIdentityState)
 
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -217,4 +222,103 @@ fun HomeScreen(
             Text("Start Discovery")
         }
     }
+}
+
+@Composable
+private fun ThisDeviceIdentityCard(
+    identityState: LocalIdentityUiState,
+) {
+    val isError = identityState is LocalIdentityUiState.Error
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isError) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.primaryContainer
+            }
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "This Device",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isError) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                },
+            )
+            when (identityState) {
+                LocalIdentityUiState.Loading -> {
+                    Text(
+                        text = "Status: Initializing local LINK identity…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+
+                is LocalIdentityUiState.Ready -> {
+                    val lifecycleText = if (identityState.wasNewlyCreated) {
+                        "Created on this install"
+                    } else {
+                        "Reused existing identity"
+                    }
+                    Text(
+                        text = "Status: Ready ($lifecycleText)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        text = "Device ID: ${identityState.shortDeviceId}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        text = "Key Security: ${identityState.securityLevel.name} — ${describeSecurityLevel(identityState.securityLevel)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        text = "Private key stays in Android Keystore. No peers are paired automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+
+                is LocalIdentityUiState.Error -> {
+                    Text(
+                        text = "Status: ${identityState.title}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Text(
+                        text = identityState.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Text(
+                        text = "Automatic key replacement is disabled to protect identity integrity.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun describeSecurityLevel(level: KeySecurityLevel): String = when (level) {
+    KeySecurityLevel.STRONGBOX -> "StrongBox secure element"
+    KeySecurityLevel.TEE -> "Trusted Execution Environment"
+    KeySecurityLevel.HARDWARE_BACKED_UNKNOWN -> "Hardware-backed (API 26–30; subtype unknown)"
+    KeySecurityLevel.SOFTWARE -> "Software-backed (no hardware isolation)"
+    KeySecurityLevel.UNKNOWN -> "Security level unavailable"
 }

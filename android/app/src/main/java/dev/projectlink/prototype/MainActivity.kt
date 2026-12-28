@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import dev.projectlink.prototype.identity.LocalIdentityBootstrap
 import dev.projectlink.prototype.nearby.NearbyConnectionsAdapter
 import dev.projectlink.prototype.state.PrototypeViewModel
 import dev.projectlink.prototype.ui.PrototypeApp
@@ -17,7 +18,11 @@ class MainActivity : ComponentActivity() {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 val adapter = NearbyConnectionsAdapter(applicationContext)
-                return PrototypeViewModel(transport = adapter) as T
+                val identityBootstrap = LocalIdentityBootstrap.createAndroid(applicationContext)
+                return PrototypeViewModel(
+                    transport = adapter,
+                    identityBootstrap = identityBootstrap,
+                ) as T
             }
         }
         ViewModelProvider(this, factory)[PrototypeViewModel::class.java]

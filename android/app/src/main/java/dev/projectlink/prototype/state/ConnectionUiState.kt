@@ -1,5 +1,6 @@
 package dev.projectlink.prototype.state
 
+import dev.projectlink.prototype.identity.LocalIdentityUiState
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.DiscoveredPeer
 import dev.projectlink.prototype.transport.PendingAuthentication
@@ -27,6 +28,7 @@ data class PrototypeLogEntry(
 data class PrototypeUiState(
     val screen: PrototypeScreen = PrototypeScreen.HOME,
     val localDisplayName: String = "",
+    val localIdentityState: LocalIdentityUiState = LocalIdentityUiState.Loading,
     val transportLabel: String = "",
     val availability: TransportAvailability = TransportAvailability.Available,
     val permissionStatus: PermissionStatus = PermissionStatus.Unknown,

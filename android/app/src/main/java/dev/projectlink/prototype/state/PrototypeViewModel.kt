@@ -2,6 +2,8 @@ package dev.projectlink.prototype.state
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dev.projectlink.prototype.identity.LocalIdentityBootstrap
+import dev.projectlink.prototype.identity.LocalIdentityUiState
 import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.protocol.TemporaryDeviceName
@@ -29,6 +31,7 @@ class PrototypeViewModel(
     private val localDisplayName: String = TemporaryDeviceName.generate(),
     private val connectionTimeoutMs: Long = DEFAULT_CONNECTION_TIMEOUT_MS,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val identityBootstrap: LocalIdentityBootstrap? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -47,6 +50,20 @@ class PrototypeViewModel(
         viewModelScope.launch {
             transport.events.collect { event ->
                 handleTransportEvent(event)
+            }
+        }
+        if (identityBootstrap != null) {
+            initializeLocalIdentity()
+        }
+    }
+
+    fun initializeLocalIdentity() {
+        val bootstrap = identityBootstrap ?: return
+        _uiState.update { it.copy(localIdentityState = LocalIdentityUiState.Loading) }
+        viewModelScope.launch {
+            val result = bootstrap.bootstrap()
+            _uiState.update { state ->
+                state.copy(localIdentityState = result.toUiState())
             }
         }
     }
@@ -396,6 +413,7 @@ class PrototypeViewModel(
 
     override fun onCleared() {
         cancelConnectionTimeout()
+        identityBootstrap?.close()
         transport.release()
         super.onCleared()
     }
