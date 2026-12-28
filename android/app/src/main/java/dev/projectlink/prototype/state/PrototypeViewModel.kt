@@ -33,7 +33,13 @@ class PrototypeViewModel(
     private val connectionTimeoutMs: Long = DEFAULT_CONNECTION_TIMEOUT_MS,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val identityBootstrap: LocalIdentityBootstrap? = null,
+    private val sessionIdGenerator: () -> String = { PingPongProtocol.generateSessionId() },
 ) : ViewModel() {
+
+    private data class PendingPing(
+        val sessionId: String,
+        val sentAtEpochMs: Long,
+    )
 
     private val _uiState = MutableStateFlow(
         PrototypeUiState(
@@ -45,7 +51,10 @@ class PrototypeViewModel(
     val uiState: StateFlow<PrototypeUiState> = _uiState.asStateFlow()
 
     private var connectionTimeoutJob: Job? = null
-    private val pendingPingTimes = mutableMapOf<Long, Long>()
+    private val pingLock = Any()
+    private var activeSessionId: String? = null
+    private var nextPingSequence: Long = 1L
+    private val pendingPings = mutableMapOf<Long, PendingPing>()
 
     init {
         viewModelScope.launch {
@@ -336,44 +345,69 @@ class PrototypeViewModel(
 
     fun sendPing() {
         val peer = _uiState.value.connectedPeer ?: return
-        val nextSequence = _uiState.value.lastPingSequence + 1L
         val sentAt = clockMs()
+        val (sessionId, sequence, pending) = synchronized(pingLock) {
+            val currentSession = activeSessionId ?: return
+            val reservedSeq = nextPingSequence++
+            val entry = PendingPing(sessionId = currentSession, sentAtEpochMs = sentAt)
+            pendingPings[reservedSeq] = entry
+            Triple(currentSession, reservedSeq, entry)
+        }
+
         val payload = try {
-            PingPongProtocol.encode(PrototypeMessage.Ping(sequence = nextSequence, sentAtEpochMs = sentAt))
+            PingPongProtocol.encode(
+                PrototypeMessage.Ping(
+                    sessionId = sessionId,
+                    sequence = sequence,
+                    sentAtEpochMs = sentAt,
+                )
+            )
         } catch (ex: IllegalArgumentException) {
+            synchronized(pingLock) {
+                if (activeSessionId == sessionId && pendingPings[sequence] == pending) {
+                    pendingPings.remove(sequence)
+                }
+            }
             _uiState.update {
                 it.copy(errorMessage = ex.message ?: "Failed to encode PING.")
             }
             return
         }
 
-        pendingPingTimes[nextSequence] = sentAt
         viewModelScope.launch {
             val result = safeTransportResult { transport.sendBytes(peer.peerId, payload) }
             result.fold(
                 onSuccess = {
                     _uiState.update { state ->
-                        if (state.connectedPeer?.peerId != peer.peerId) return@update state
+                        if (state.connectedPeer?.peerId != peer.peerId || !isActiveSession(sessionId)) {
+                            return@update state
+                        }
                         appendLog(
                             state.copy(
-                                lastPingSequence = nextSequence,
-                                statusMessage = "Sent PING #$nextSequence. Waiting for PONG...",
+                                lastPingSequence = maxOf(state.lastPingSequence, sequence),
+                                statusMessage = "Sent PING #$sequence. Waiting for PONG...",
                                 errorMessage = null,
                             ),
-                            "Sent PING #$nextSequence (${payload.size} bytes).",
+                            "Sent PING #$sequence (${payload.size} bytes).",
                         )
                     }
                 },
                 onFailure = { error ->
-                    pendingPingTimes.remove(nextSequence)
+                    synchronized(pingLock) {
+                        if (activeSessionId == sessionId && pendingPings[sequence] == pending) {
+                            pendingPings.remove(sequence)
+                        }
+                    }
                     _uiState.update { state ->
-                        if (state.connectedPeer?.peerId != peer.peerId) return@update state
+                        if (state.connectedPeer?.peerId != peer.peerId || !isActiveSession(sessionId)) {
+                            return@update state
+                        }
                         appendLog(
                             state.copy(
                                 errorMessage = error.message ?: "Failed to send PING.",
                                 statusMessage = "PING failed.",
                             ),
-                            "Failed to send PING #$nextSequence: ${error.message ?: "unknown"}",
+                            "Failed to send PING #$sequence: ${error.message ?: "unknown"}",
                             isError = true,
                         )
                     }
@@ -387,7 +421,7 @@ class PrototypeViewModel(
             ?: _uiState.value.pendingAuthentication?.peerId
             ?: _uiState.value.requestingPeerId
         cancelConnectionTimeout()
-        pendingPingTimes.clear()
+        clearPingSession()
 
         viewModelScope.launch {
             if (peerId != null) {
@@ -419,7 +453,7 @@ class PrototypeViewModel(
 
     override fun onCleared() {
         cancelConnectionTimeout()
-        pendingPingTimes.clear()
+        clearPingSession()
         runCatching { identityBootstrap?.close() }
         runCatching { transport.release() }
         super.onCleared()
@@ -504,6 +538,19 @@ class PrototypeViewModel(
                     }
                     return
                 }
+                val activeRequestPeerId = current.requestingPeerId
+                if (activeRequestPeerId != null && activeRequestPeerId != event.authentication.peerId) {
+                    viewModelScope.launch {
+                        safeTransportResult { transport.rejectConnection(event.authentication.peerId) }
+                    }
+                    _uiState.update { state ->
+                        appendLog(
+                            state,
+                            "Rejected competing connection request while connecting to another peer.",
+                        )
+                    }
+                    return
+                }
 
                 // Always move to Authentication screen for explicit human confirmation on BOTH devices.
                 startConnectionTimeout(
@@ -548,7 +595,7 @@ class PrototypeViewModel(
                 }
 
                 cancelConnectionTimeout()
-                pendingPingTimes.clear()
+                startNewPingSession()
                 // Stop advertising/discovery during the active one-to-one test session.
                 viewModelScope.launch {
                     safeTransportUnit { transport.stopAdvertising() }
@@ -645,7 +692,7 @@ class PrototypeViewModel(
                     return
                 }
                 cancelConnectionTimeout()
-                pendingPingTimes.clear()
+                clearPingSession()
                 _uiState.update { state ->
                     appendLog(
                         state.copy(
@@ -715,7 +762,9 @@ class PrototypeViewModel(
             onSuccess = { message ->
                 when (message) {
                     is PrototypeMessage.Ping -> {
+                        val sessionAtReceive = currentSessionId()
                         val pong = PrototypeMessage.Pong(
+                            sessionId = message.sessionId,
                             sequence = message.sequence,
                             echoedSentAtEpochMs = message.sentAtEpochMs,
                             respondedAtEpochMs = clockMs(),
@@ -725,7 +774,12 @@ class PrototypeViewModel(
                             safeTransportResult { transport.sendBytes(peerId, pongBytes) }
                                 .onSuccess {
                                     _uiState.update { state ->
-                                        if (state.connectedPeer?.peerId != peerId) return@update state
+                                        if (state.connectedPeer?.peerId != peerId ||
+                                            sessionAtReceive == null ||
+                                            !isActiveSession(sessionAtReceive)
+                                        ) {
+                                            return@update state
+                                        }
                                         appendLog(
                                             state.copy(
                                                 statusMessage = "Received PING #${message.sequence} and replied with PONG.",
@@ -736,7 +790,12 @@ class PrototypeViewModel(
                                 }
                                 .onFailure { error ->
                                     _uiState.update { state ->
-                                        if (state.connectedPeer?.peerId != peerId) return@update state
+                                        if (state.connectedPeer?.peerId != peerId ||
+                                            sessionAtReceive == null ||
+                                            !isActiveSession(sessionAtReceive)
+                                        ) {
+                                            return@update state
+                                        }
                                         appendLog(
                                             state.copy(
                                                 errorMessage = error.message ?: "Failed to reply with PONG.",
@@ -750,18 +809,44 @@ class PrototypeViewModel(
                     }
 
                     is PrototypeMessage.Pong -> {
-                        val sentAt = pendingPingTimes.remove(message.sequence)
-                        val rtt = sentAt?.let { (clockMs() - it).coerceAtLeast(0L) }
+                        val matchedSentAt = synchronized(pingLock) {
+                            val currentSession = activeSessionId
+                            if (currentSession == null || message.sessionId != currentSession) {
+                                null
+                            } else {
+                                val pending = pendingPings[message.sequence]
+                                if (pending != null &&
+                                    pending.sessionId == currentSession &&
+                                    pending.sentAtEpochMs == message.echoedSentAtEpochMs
+                                ) {
+                                    pendingPings.remove(message.sequence)
+                                    pending.sentAtEpochMs
+                                } else {
+                                    null
+                                }
+                            }
+                        }
+
+                        if (matchedSentAt == null) {
+                            _uiState.update { state ->
+                                appendLog(
+                                    state,
+                                    "Ignored unmatched or stale PONG #${message.sequence}.",
+                                )
+                            }
+                            return
+                        }
+
+                        val rtt = (clockMs() - matchedSentAt).coerceAtLeast(0L)
                         _uiState.update { state ->
-                            val rttText = rtt?.let { " (${it} ms)" } ?: ""
                             appendLog(
                                 state.copy(
                                     lastPongSequence = message.sequence,
                                     lastPongRoundTripMs = rtt,
-                                    statusMessage = "Received PONG #${message.sequence}$rttText.",
+                                    statusMessage = "Received PONG #${message.sequence} ($rtt ms).",
                                     errorMessage = null,
                                 ),
-                                "Received PONG #${message.sequence}$rttText.",
+                                "Received PONG #${message.sequence} ($rtt ms).",
                             )
                         }
                     }
@@ -814,6 +899,27 @@ class PrototypeViewModel(
         connectionTimeoutJob?.cancel()
         connectionTimeoutJob = null
     }
+
+    private fun startNewPingSession() {
+        synchronized(pingLock) {
+            activeSessionId = sessionIdGenerator()
+            nextPingSequence = 1L
+            pendingPings.clear()
+        }
+    }
+
+    private fun clearPingSession() {
+        synchronized(pingLock) {
+            activeSessionId = null
+            nextPingSequence = 1L
+            pendingPings.clear()
+        }
+    }
+
+    private fun currentSessionId(): String? = synchronized(pingLock) { activeSessionId }
+
+    private fun isActiveSession(sessionId: String): Boolean =
+        synchronized(pingLock) { activeSessionId == sessionId }
 
     private fun safeCheckAvailability(): TransportAvailability {
         return try {

@@ -25,6 +25,7 @@ import dev.projectlink.prototype.trust.TrustStoreWriteResult
 import dev.projectlink.prototype.trust.TrustedDeviceRecord
 import dev.projectlink.prototype.trust.TrustedDeviceStore
 import java.security.PrivateKey
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -52,10 +53,13 @@ class PrototypeViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private var fakeClock = 1_000L
 
+    private var nextSessionIndex = 0
+
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         fakeClock = 1_000L
+        nextSessionIndex = 0
     }
 
     @After
@@ -70,6 +74,10 @@ class PrototypeViewModelTest {
             localDisplayName = "LINK-Temp-TEST",
             connectionTimeoutMs = 10_000L,
             clockMs = { fakeClock },
+            sessionIdGenerator = {
+                nextSessionIndex++
+                nextSessionIndex.toString(16).padStart(16, '0')
+            },
         )
     }
 
@@ -153,6 +161,7 @@ class PrototypeViewModelTest {
         fakeClock += 37L
         val pongBytes = PingPongProtocol.encode(
             PrototypeMessage.Pong(
+                sessionId = sentPing.sessionId,
                 sequence = sentPing.sequence,
                 echoedSentAtEpochMs = sentPing.sentAtEpochMs,
                 respondedAtEpochMs = fakeClock,
@@ -163,12 +172,17 @@ class PrototypeViewModelTest {
         assertEquals(1L, vm.uiState.value.lastPongSequence)
         assertEquals(37L, vm.uiState.value.lastPongRoundTripMs)
 
-        // Incoming PING gets automatic PONG reply.
-        val incomingPing = PingPongProtocol.encode(PrototypeMessage.Ping(sequence = 9L, sentAtEpochMs = 500L))
+        // Incoming PING gets automatic PONG reply echoing sessionId, sequence, and timestamp.
+        val incomingSession = "abcdef0123456789"
+        val incomingPing = PingPongProtocol.encode(
+            PrototypeMessage.Ping(sessionId = incomingSession, sequence = 9L, sentAtEpochMs = 500L)
+        )
         transport.emit(TransportEvent.BytesReceived(peerId = "ep-1", payloadId = 11L, bytes = incomingPing))
         runCurrent()
         val reply = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Pong
+        assertEquals(incomingSession, reply.sessionId)
         assertEquals(9L, reply.sequence)
+        assertEquals(500L, reply.echoedSentAtEpochMs)
 
         // Invalid payload is safely rejected with error.
         transport.emit(
@@ -478,7 +492,9 @@ class PrototypeViewModelTest {
         runCurrent()
 
         val sentCountBefore = transport.sentPayloads.size
-        val stalePing = PingPongProtocol.encode(PrototypeMessage.Ping(sequence = 1L, sentAtEpochMs = 100L))
+        val stalePing = PingPongProtocol.encode(
+            PrototypeMessage.Ping(sessionId = "0000000000000001", sequence = 1L, sentAtEpochMs = 100L)
+        )
         transport.emit(TransportEvent.BytesReceived("ep-1", payloadId = 99L, bytes = stalePing))
         runCurrent()
         // Stale payload from ep-1 must be rejected and produce no PONG reply.
@@ -508,7 +524,10 @@ class PrototypeViewModelTest {
         vm.sendPing()
         runCurrent()
         assertEquals(1L, vm.uiState.value.lastPingSequence)
-        val pong1 = PingPongProtocol.encode(PrototypeMessage.Pong(1L, 1_000L, 1_010L))
+        val sent1 = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        val pong1 = PingPongProtocol.encode(
+            PrototypeMessage.Pong(sent1.sessionId, 1L, sent1.sentAtEpochMs, 1_010L)
+        )
         transport.emit(TransportEvent.BytesReceived("ep-s1", 1L, pong1))
         runCurrent()
         assertEquals(1L, vm.uiState.value.lastPongSequence)
@@ -533,9 +552,10 @@ class PrototypeViewModelTest {
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-s1", "LINK-Temp-S1")))
         runCurrent()
 
-        // Delayed PONG #1 arriving before any PING #1 in session 2 must have null RTT.
+        // Delayed PONG #1 arriving before any PING #1 in session 2 must be ignored.
         transport.emit(TransportEvent.BytesReceived("ep-s1", 2L, pong1))
         runCurrent()
+        assertNull(vm.uiState.value.lastPongSequence)
         assertNull(vm.uiState.value.lastPongRoundTripMs)
 
         vm.sendPing()
@@ -543,6 +563,203 @@ class PrototypeViewModelTest {
         assertEquals(1L, vm.uiState.value.lastPingSequence)
         val sent = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
         assertEquals(1L, sent.sequence)
+    }
+
+    // Task 3.3E.1 Issue 1: Delayed PONG from Session 1 must NOT complete Session 2's pending PING #1
+    // (even when sequence matches AND clockMs has not advanced!).
+    @Test
+    fun delayedPongFromSession1_doesNotCompleteSession2PendingPing1() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        // Session 1: connect and send PING #1 at fakeClock = 1_000L.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-same", "LINK-Temp-SAME", "1212", isIncoming = false)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-SAME")))
+        runCurrent()
+        vm.sendPing()
+        runCurrent()
+        val s1Ping = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        val s1Pong = PingPongProtocol.encode(
+            PrototypeMessage.Pong(
+                sessionId = s1Ping.sessionId,
+                sequence = s1Ping.sequence,
+                echoedSentAtEpochMs = s1Ping.sentAtEpochMs,
+                respondedAtEpochMs = 1_005L,
+            )
+        )
+
+        vm.disconnect()
+        runCurrent()
+
+        // Session 2: reconnect on SAME endpoint ID and send PING #1 at SAME fakeClock = 1_000L.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-same", "LINK-Temp-SAME", "3434", isIncoming = true)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-SAME")))
+        runCurrent()
+        vm.sendPing()
+        runCurrent()
+        val s2Ping = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        assertEquals(1L, s2Ping.sequence)
+        assertTrue(s1Ping.sessionId != s2Ping.sessionId)
+
+        // Deliver delayed Session 1 PONG -> must NOT complete Session 2's pending PING #1!
+        fakeClock = 1_050L
+        transport.emit(TransportEvent.BytesReceived("ep-same", 50L, s1Pong))
+        runCurrent()
+        assertNull(vm.uiState.value.lastPongSequence)
+        assertNull(vm.uiState.value.lastPongRoundTripMs)
+
+        // Wrong echoedSentAtEpochMs with Session 2's sessionId -> must ALSO be ignored!
+        val wrongTsPong = PingPongProtocol.encode(
+            PrototypeMessage.Pong(
+                sessionId = s2Ping.sessionId,
+                sequence = s2Ping.sequence,
+                echoedSentAtEpochMs = s2Ping.sentAtEpochMs + 1L,
+                respondedAtEpochMs = 1_060L,
+            )
+        )
+        transport.emit(TransportEvent.BytesReceived("ep-same", 51L, wrongTsPong))
+        runCurrent()
+        assertNull(vm.uiState.value.lastPongSequence)
+        assertNull(vm.uiState.value.lastPongRoundTripMs)
+
+        // Genuine matching Session 2 PONG -> MUST succeed and compute exact RTT!
+        fakeClock = 1_080L
+        val s2Pong = PingPongProtocol.encode(
+            PrototypeMessage.Pong(
+                sessionId = s2Ping.sessionId,
+                sequence = s2Ping.sequence,
+                echoedSentAtEpochMs = s2Ping.sentAtEpochMs,
+                respondedAtEpochMs = 1_075L,
+            )
+        )
+        transport.emit(TransportEvent.BytesReceived("ep-same", 52L, s2Pong))
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPongSequence)
+        assertEquals(80L, vm.uiState.value.lastPongRoundTripMs)
+
+        // Duplicate delivery of s2Pong -> must be ignored without corrupting state.
+        fakeClock = 1_200L
+        transport.emit(TransportEvent.BytesReceived("ep-same", 53L, s2Pong))
+        runCurrent()
+        assertEquals(80L, vm.uiState.value.lastPongRoundTripMs)
+    }
+
+    // Task 3.3E.1 Issue 2: Concurrent rapid sendPing() calls reserve distinct sequences safely,
+    // and failure of one send must not corrupt the other.
+    @Test
+    fun concurrentSendPing_reservesDistinctSequencesAndIsolatesFailure() = runTest(dispatcher) {
+        val gate1 = CompletableDeferred<Result<Long>>()
+        val gate2 = CompletableDeferred<Result<Long>>()
+        val sendGates = ArrayDeque(listOf(gate1, gate2))
+        val transport = FakeTransport(sendGateProvider = { sendGates.removeFirstOrNull() })
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-conc", "LINK-Temp-CONC", "5656", isIncoming = false)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-conc", "LINK-Temp-CONC")))
+        runCurrent()
+
+        // Fire two PINGs rapidly BEFORE either sendBytes() completes.
+        fakeClock = 2_000L
+        vm.sendPing()
+        fakeClock = 2_010L
+        vm.sendPing()
+        runCurrent()
+
+        assertEquals(2, transport.sentPayloads.size)
+        val ping1 = PingPongProtocol.decode(transport.sentPayloads[0]).getOrThrow() as PrototypeMessage.Ping
+        val ping2 = PingPongProtocol.decode(transport.sentPayloads[1]).getOrThrow() as PrototypeMessage.Ping
+        assertEquals(1L, ping1.sequence)
+        assertEquals(2L, ping2.sequence)
+        assertEquals(2_000L, ping1.sentAtEpochMs)
+        assertEquals(2_010L, ping2.sentAtEpochMs)
+
+        // Fail PING #1 and succeed PING #2.
+        gate1.complete(Result.failure(IllegalStateException("Transient send error")))
+        gate2.complete(Result.success(2L))
+        runCurrent()
+        assertEquals(2L, vm.uiState.value.lastPingSequence)
+
+        // PONG for PING #1 must now be ignored (its pending entry was removed on send failure).
+        fakeClock = 2_050L
+        val pong1 = PingPongProtocol.encode(
+            PrototypeMessage.Pong(ping1.sessionId, 1L, ping1.sentAtEpochMs, 2_040L)
+        )
+        transport.emit(TransportEvent.BytesReceived("ep-conc", 10L, pong1))
+        runCurrent()
+        assertNull(vm.uiState.value.lastPongSequence)
+
+        // PONG for PING #2 must match cleanly with exact RTT = 2050 - 2010 = 40 ms.
+        val pong2 = PingPongProtocol.encode(
+            PrototypeMessage.Pong(ping2.sessionId, 2L, ping2.sentAtEpochMs, 2_045L)
+        )
+        transport.emit(TransportEvent.BytesReceived("ep-conc", 11L, pong2))
+        runCurrent()
+        assertEquals(2L, vm.uiState.value.lastPongSequence)
+        assertEquals(40L, vm.uiState.value.lastPongRoundTripMs)
+    }
+
+    // Task 3.3E.1 Issue 3: Competing incoming ConnectionInitiated during outgoing request to peer A
+    // must reject peer B, preserve peer A's request, and NOT cancel/reset peer A's timeout.
+    @Test
+    fun competingIncomingDuringOutgoingRequest_preservesPeerAAndItsTimeout() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        vm.startDiscovery()
+        runCurrent()
+        val peerA = DiscoveredPeer(id = "ep-a", displayName = "LINK-Temp-AAAA")
+        transport.emit(TransportEvent.PeerFound(peerA))
+        runCurrent()
+
+        vm.connectToPeer(peerA)
+        runCurrent()
+        assertEquals("ep-a", vm.uiState.value.requestingPeerId)
+
+        // Advance halfway through the 10s timeout, then receive competing incoming request from peer B.
+        advanceTimeBy(5_000L)
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-b", "LINK-Temp-BBBB", "9999", isIncoming = true)
+            )
+        )
+        runCurrent()
+
+        // Peer B must be rejected; state remains DISCOVERY with requestingPeerId = ep-a.
+        assertEquals(listOf("ep-b"), transport.rejectedPeers)
+        assertEquals(PrototypeScreen.DISCOVERY, vm.uiState.value.screen)
+        assertEquals("ep-a", vm.uiState.value.requestingPeerId)
+        assertNull(vm.uiState.value.pendingAuthentication)
+
+        // Advance remaining 5,001 ms -> peer A's ORIGINAL timeout must fire right on schedule.
+        advanceTimeBy(5_001L)
+        runCurrent()
+        assertEquals(listOf("ep-a"), transport.disconnectedPeers)
+        assertNull(vm.uiState.value.requestingPeerId)
+        assertTrue(vm.uiState.value.errorMessage?.contains("timed out", ignoreCase = true) == true)
     }
 
     // Scenario 9: Transport methods throwing exceptions are handled safely without crashing.
@@ -627,6 +844,7 @@ class PrototypeViewModelTest {
         var throwOnAvailability: Boolean = false,
         var throwOnOperations: Boolean = false,
         var throwOnRelease: Boolean = false,
+        private val sendGateProvider: (() -> CompletableDeferred<Result<Long>>?)? = null,
     ) : LocalTransport {
         override val transportLabel: String = "Fake Transport"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 32)
@@ -687,7 +905,12 @@ class PrototypeViewModelTest {
         override suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long> {
             if (throwOnOperations) throw IllegalStateException("Send boom")
             sentPayloads.add(bytes)
-            return Result.success(sentPayloads.size.toLong())
+            val gate = sendGateProvider?.invoke()
+            return if (gate != null) {
+                gate.await()
+            } else {
+                Result.success(sentPayloads.size.toLong())
+            }
         }
 
         override suspend fun disconnectFromPeer(peerId: String) {

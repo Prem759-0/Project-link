@@ -8,9 +8,15 @@ import java.nio.charset.StandardCharsets
 
 class PingPongProtocolTest {
 
+    private val sessionId = "0123456789abcdef"
+
     @Test
     fun encodeAndDecodePing_roundTrips() {
-        val ping = PrototypeMessage.Ping(sequence = 7L, sentAtEpochMs = 1_700_000_000_000L)
+        val ping = PrototypeMessage.Ping(
+            sessionId = sessionId,
+            sequence = 7L,
+            sentAtEpochMs = 1_700_000_000_000L,
+        )
         val encoded = PingPongProtocol.encode(ping)
 
         assertTrue(encoded.size <= PingPongProtocol.MAX_PAYLOAD_BYTES)
@@ -22,6 +28,7 @@ class PingPongProtocolTest {
     @Test
     fun encodeAndDecodePong_roundTrips() {
         val pong = PrototypeMessage.Pong(
+            sessionId = sessionId,
             sequence = 42L,
             echoedSentAtEpochMs = 1_700_000_000_100L,
             respondedAtEpochMs = 1_700_000_000_125L,
@@ -56,28 +63,41 @@ class PingPongProtocolTest {
 
     @Test
     fun decode_rejectsUnknownCommandType() {
-        val raw = "LINKPROTO|1|EXEC|rm -rf /".toByteArray(StandardCharsets.UTF_8)
+        val raw = "LINKPROTO|2|EXEC|rm -rf /".toByteArray(StandardCharsets.UTF_8)
         assertTrue(PingPongProtocol.decode(raw).isFailure)
     }
 
     @Test
-    fun decode_rejectsWrongVersion() {
-        val raw = "LINKPROTO|99|PING|1|12345".toByteArray(StandardCharsets.UTF_8)
-        assertTrue(PingPongProtocol.decode(raw).isFailure)
+    fun decode_rejectsWrongAndLegacyV1Versions() {
+        assertTrue(PingPongProtocol.decode("LINKPROTO|99|PING|$sessionId|1|12345".toByteArray(StandardCharsets.UTF_8)).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|1|PING|1|12345".toByteArray(StandardCharsets.UTF_8)).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|1|PONG|1|12345|12350".toByteArray(StandardCharsets.UTF_8)).isFailure)
     }
 
     @Test
     fun decode_rejectsControlCharacters() {
-        val raw = "LINKPROTO|1|PING|1|12345\n".toByteArray(StandardCharsets.UTF_8)
+        val raw = "LINKPROTO|2|PING|$sessionId|1|12345\n".toByteArray(StandardCharsets.UTF_8)
         assertTrue(PingPongProtocol.decode(raw).isFailure)
     }
 
     @Test
-    fun decode_rejectsNegativeOrMalformedNumbers() {
-        assertTrue(PingPongProtocol.decode("LINKPROTO|1|PING|-1|100".toByteArray()).isFailure)
-        assertTrue(PingPongProtocol.decode("LINKPROTO|1|PING|abc|100".toByteArray()).isFailure)
-        assertTrue(PingPongProtocol.decode("LINKPROTO|1|PING|1|100|extra".toByteArray()).isFailure)
-        assertTrue(PingPongProtocol.decode("LINKPROTO|1|PONG|1|100".toByteArray()).isFailure)
+    fun decode_rejectsNegativeOrMalformedNumbersAndSessionIds() {
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PING|$sessionId|-1|100".toByteArray()).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PING|$sessionId|abc|100".toByteArray()).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PING|$sessionId|1|100|extra".toByteArray()).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PONG|$sessionId|1|100".toByteArray()).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PING|short|1|100".toByteArray()).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PING|0123456789ABCDEF|1|100".toByteArray()).isFailure)
+        assertTrue(PingPongProtocol.decode("LINKPROTO|2|PING|0123456789abcdeg|1|100".toByteArray()).isFailure)
+    }
+
+    @Test
+    fun generateSessionId_producesValidLowercaseHex() {
+        val id1 = PingPongProtocol.generateSessionId()
+        val id2 = PingPongProtocol.generateSessionId()
+        assertTrue(PingPongProtocol.isValidSessionId(id1))
+        assertTrue(PingPongProtocol.isValidSessionId(id2))
+        assertFalse(id1 == id2)
     }
 
     @Test
