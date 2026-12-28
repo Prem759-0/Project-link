@@ -32,7 +32,14 @@ From a terminal in `android/`:
 
 On Windows PowerShell, use `.\gradlew.bat` instead of `./gradlew`. The wrapper downloads the pinned Gradle 8.10.2 distribution automatically. Do not regenerate or replace the wrapper as part of ordinary builds.
 
-The hosted workflow [Android Prototype CI](../.github/workflows/android-prototype-ci.yml) runs unit tests, assembles the debug APK, runs lint, and uploads the build artifacts for pushes to `feat/android-nearby-prototype`.
+The hosted workflow [Android Prototype CI](../.github/workflows/android-prototype-ci.yml) runs automated Android build, unit tests, lint, merged-manifest/APK permission validation, and API 35 AOSP emulator instrumentation tests after Android code changes on `feat/android-nearby-prototype`.
+
+## Milestone-Based Testing Policy
+
+- **Automated CI on Android changes:** GitHub Actions runs build, JVM unit tests, lint, and API 35 AOSP emulator instrumentation tests after Android code changes.
+- **Milestone-based physical testing:** Physical-device testing is performed at **planned milestone acceptance checkpoints**, not after every development task.
+- **No per-task APK installs required:** The founder does **not** need to download and install a new APK after every task; APK artifacts remain available in GitHub Actions for milestone acceptance testing.
+- **Current priority:** Independent Android engineering review and pairing security review (persistent pairing remains **PROPOSED — NOT YET SECURITY-APPROVED**; QR pairing is not implemented).
 
 ## Permissions Requested
 
@@ -74,12 +81,20 @@ Each installation now bootstraps its own persistent P-256 (`secp256r1`) device i
 
 ### Founder-Reported Two-Phone Test
 
-- **Reported passing:** Both physical phones connected via Nearby Connections, matched authentication digits **`7442`**, and exchanged `PING`/`PONG` in **both directions**.
-- **NOT established by that single report (still verify explicitly):**
-  - Offline / airplane-mode verification (internet fully disabled, only local Wi-Fi + Bluetooth radios enabled).
-  - Disconnect and reconnect cycle verification.
-  - Persistent trusted pairing (not implemented yet).
-  - Task 3.3C "This Device" identity persistence/reuse and `KeySecurityLevel` display on real phones.
+- **Reported passing:** Both physical phones connected via Nearby Connections, matched authentication digits **`7442`**, and exchanged `PING`/`PONG` in **both directions**. Temporary `PING`/`PONG` sessions do **not** create trusted-device relationships.
+
+### Pending Physical-Device Milestone Checks (Deferred to Planned Acceptance Checkpoint)
+
+The following physical-device checks remain **PENDING** until a planned milestone acceptance checkpoint (not yet verified on real hardware):
+
+- Local identity creation and reuse.
+- Keystore security-level reporting (`STRONGBOX`, `TEE`, `HARDWARE_BACKED_UNKNOWN` on API 26–30, or `SOFTWARE`).
+- Two-phone connection and disconnection/reconnection.
+- Device-to-device (D2D) backup migration behavior.
+- Radio-off recovery.
+- Offline / airplane-mode-only Nearby verification (internet fully disabled, only local Wi-Fi + Bluetooth radios enabled).
+
+Persistent trusted-device pairing and QR pairing are **not implemented** and remain **PROPOSED — NOT YET SECURITY-APPROVED**.
 
 ### Manual Two-Phone Verification Checklist
 
