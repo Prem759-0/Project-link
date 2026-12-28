@@ -17,20 +17,21 @@ Related: [PAIRING.md](PAIRING.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECT
 
 ## 1. Existing Architecture & Implementation Boundary
 
-Verified baseline on `feat/android-nearby-prototype` (`2814ba41a95dbf952ddcbb1334add22e18036441`):
+Verified implementation status on `feat/android-nearby-prototype` (Revision 2 design baseline `2814ba4`; implementation rows synchronized through Task 3.3E.1 `f94b91c`):
 
 | Capability | Status | Evidence |
 | --- | --- | --- |
 | Offline Nearby Connections (`P2P_POINT_TO_POINT`) | **Verified (code + CI + 2 real phones)** | `NearbyConnectionsAdapter.kt` |
 | Ephemeral non-identifying names (`LINK-Temp-XXXX`) | **Verified (code + unit test)** | `TemporaryDeviceName` in `PingPongProtocol.kt` |
 | 4-digit Nearby prompt (`authenticationDigits`) & mutual Accept/Reject | **Verified (code + 2 real phones)** | `NearbyConnectionsAdapter.kt`, `PrototypeViewModel.kt` |
-| Strict `LINKPROTO\|1\|PING/PONG` framing (≤1,024 B) | **Verified (code + 10 unit tests)** | `PingPongProtocol.kt` |
+| Strict `LINKPROTO\|2\|PING/PONG` framing with 16-hex `sessionId` correlation (≤1,024 B; v1 rejected as incompatible) | **Verified (code + CI `52341365421` & `52341374854`: 67/67 JVM; real-device v2 check PENDING)** | `PingPongProtocol.kt`, `PingPongProtocolTest.kt` |
 | Normal Wi-Fi permissions (no `maxSdkVersion="32"` on `ACCESS_WIFI_STATE` / `CHANGE_WIFI_STATE`) | **Verified (CI `52274896702` + `aapt2` + 2 real phones)** | `AndroidManifest.xml` |
 | Version-aware runtime permissions (API 26–35; no location on 33+) | **Verified (code + 6 unit tests)** | `NearbyPermissionHelper.kt` |
 | Transport abstraction (`LocalTransport`) | **Verified (code)** | `LocalTransport.kt` |
 | Task 3.3B-1: `DeviceIdentityProvider` (Keystore P-256) | **Verified (JVM + API 35 emulator CI `52300554285`)** | `identity/` package |
 | Task 3.3B-2: `TrustedDeviceStore` (`SQLiteOpenHelper` under `noBackupFilesDir`) + backup rules | **Verified (JVM + API 35 emulator CI `52300554285`)** | `trust/` package, `res/xml/` |
-| Task 3.3C: Local device identity bootstrap & Home "This Device" card | **Implementing in Task 3.3C (no peer pairing)** | `LocalIdentityBootstrap.kt`, `PrototypeViewModel.kt`, `HomeScreen.kt` |
+| Task 3.3C: Local device identity bootstrap & Home "This Device" card | **Verified (CI `52319876574`, `52341365421`, `52341374854`; real-device persistence PENDING)** | `LocalIdentityBootstrap.kt`, `PrototypeViewModel.kt`, `HomeScreen.kt` |
+| Tasks 3.3E & 3.3E.1: Temporary session state-machine hardening, atomic `PING` reservation & outgoing-request race guard | **Verified (CI `52341365421` & `52341374854`: 67/67 JVM, 3/3 API 35 emulator)** | `PrototypeViewModel.kt`, `NearbyConnectionsAdapter.kt`, `PrototypeViewModelTest.kt` |
 | QR pairing protocol / screens / `CAMERA` permission | **NOT APPROVED / NOT IMPLEMENTED** | Deferred |
 | `PENDING` → `ACTIVE` promotion & reconciliation | **NOT APPROVED / NOT IMPLEMENTED** | Deferred |
 | File transfer, backend, accounts, Windows companion | **Not implemented** | `server/`, `web/`, `windows/` contain `.gitkeep` only |
@@ -277,3 +278,4 @@ QR_PROOF_AND_HMAC_OK (qr_secret already zeroed!)
 | Revision 1 (Task 3.3A Rev 1) | 2026-12-28 | Antigravity | Replaced short-code/SAS with QR-only pairing, added `PENDING`/`ACTIVE` model, strict tombstones, `SQLiteOpenHelper` + backup rules. |
 | **Revision 2 (Task 3.3B)** | **2026-12-28** | **Antigravity** | **Incorporated Claude's second-review findings:** `uint16_be` version; **82 B** base + **16 B `endpoint_tag`** = **98 B** complete payload (Base64URL no padding); `endpoint_tag` in advertising/discovery & transcript hash; `getRawAuthenticationToken()` binding with undocumented-contract caveat; strict `isIncomingConnection` role checks; `PENDING`/`ACTIVE` reconciliation state machine retaining `pairing_hash`; prohibited `INSERT OR REPLACE` & overwrite of `ACTIVE`/`REVOKED`; signed consent/abort/reconciliation messages; scanner fingerprint confirmation; immediate `qr_secret` disposal after HMAC verification; flagged initial issuer-only proof vs. full mutual proof honestly as **UNRESOLVED**. Marked pairing protocol **`PROPOSED — NOT YET SECURITY-APPROVED`**; started only approved Tasks **3.3B-1** and **3.3B-2**. |
 | Revision 2 note (Task 3.3C) | 2026-12-28 | Antigravity | Integrated local-only device identity bootstrap (`LocalIdentityBootstrap`) and Home **This Device** card; recorded founder-reported real two-phone test (connected, matched digits **`7442`**, bidirectional `PING`/`PONG`), explicitly distinct from offline/airplane-mode verification, disconnect/reconnect verification, and persistent trusted pairing. Pairing protocol itself remains unchanged and **`PROPOSED — NOT YET SECURITY-APPROVED`**. |
+| Revision 2 note (Tasks 3.3E / 3.3E.1 / 3.3E.2) | 2026-12-28 | Antigravity | Hardened temporary-session state machine and bumped temporary `PING`/`PONG` wire protocol to `LINKPROTO` v2 with 16-hex `sessionId` correlation (`f94b91c`; CI runs `52341365421` & `52341374854`: 67/67 JVM, 3/3 API 35 emulator, 0 lint errors, 34 warnings). Updated Section 1 implementation table factually; PR #1 remains open & unmerged. Proposed persistent pairing protocol and unresolved items `U-1`–`U-6` remain unchanged and **`PROPOSED — NOT YET SECURITY-APPROVED`**. |

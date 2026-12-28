@@ -1,12 +1,12 @@
 # Project LINK — Android Nearby Connectivity Prototype (Task 3.0)
 
-Status: **Task 3.3C implementation complete (`0290465`, CI run [52319876574](https://github.com/Prem759-0/Project-link/actions/runs/52319876574)): `54/54` JVM unit tests, `3/3` API 35 AOSP emulator instrumentation tests, `0` lint errors, `34` warnings, and merged-manifest / `aapt2` APK permission checks passed. Physical-device identity persistence verification is PENDING. Persistent trusted-device pairing and QR pairing remain PROPOSED — NOT YET SECURITY-APPROVED.**
+Status: **Tasks 3.3C, 3.3E, and 3.3E.1 complete (`f94b91c8ec9d5468c53303c1c3e3689c4257a748`; 12 commits ahead of `main`, 0 behind at inspected baseline; PR #1 open and unmerged). CI runs [52341365421](https://github.com/Prem759-0/Project-link/actions/runs/52341365421) and [52341374854](https://github.com/Prem759-0/Project-link/actions/runs/52341374854) succeeded on both jobs: `67/67` JVM unit tests, `3/3` API 35 AOSP emulator instrumentation tests, `0` lint errors, `34` warnings, and merged-manifest / `aapt2` APK permission checks passed. Temporary protocol is now `LINKPROTO` v2 (`sessionId` correlation; incompatible with v1 APKs). Physical-device milestone checks remain PENDING. Permanent pairing, QR scanning, trusted reconnect, and file transfer are NOT implemented; QR pairing remains PROPOSED — NOT YET SECURITY-APPROVED.**
 
 This module is a small proof-of-concept verifying whether two physical Android phones can:
 
 1. Discover each other via Google Nearby Connections (`Strategy.P2P_POINT_TO_POINT`) without internet access.
 2. Require explicit user confirmation on **both** devices after comparing `authenticationDigits`.
-3. Exchange strictly validated `PING`/`PONG` `BYTES` payloads (under 1 KB, well below Nearby's 32 KB limit).
+3. Exchange strictly validated `LINKPROTO` v2 `PING`/`PONG` `BYTES` payloads with `sessionId` correlation (under 1 KB, well below Nearby's 32 KB limit). **Note:** `LINKPROTO` v1 and v2 debug APKs are incompatible — install matching versions on both test phones.
 
 It is **NOT** the production pairing system, file-transfer engine, or permanent device-trust store.
 
@@ -39,7 +39,7 @@ The hosted workflow [Android Prototype CI](../.github/workflows/android-prototyp
 - **Automated CI on Android changes:** GitHub Actions runs build, JVM unit tests, lint, and API 35 AOSP emulator instrumentation tests after Android code changes.
 - **Milestone-based physical testing:** Physical-device testing is performed at **planned milestone acceptance checkpoints**, not after every development task.
 - **No per-task APK installs required:** The founder does **not** need to download and install a new APK after every task; APK artifacts remain available in GitHub Actions for milestone acceptance testing.
-- **Current priority:** Independent Android engineering review and pairing security review (persistent pairing remains **PROPOSED — NOT YET SECURITY-APPROVED**; QR pairing is not implemented).
+- **Next steps:** Documentation closeout (Task 3.3E.2), independent pairing security review, ChatGPT review (PR #1 remains open and unmerged), and planned two-phone acceptance testing using matching `LINKPROTO` v2 APKs. Permanent pairing, QR scanning, trusted reconnect, and file transfer are **not implemented**; QR pairing remains **PROPOSED — NOT YET SECURITY-APPROVED**.
 
 ## Permissions Requested
 
@@ -73,8 +73,8 @@ Each installation now bootstraps its own persistent P-256 (`secp256r1`) device i
 
 | Concept | Scope & Storage | Current Status |
 | --- | --- | --- |
-| **Temporary Nearby sessions** | Ephemeral `LINK-Temp-XXXX` name, 4-digit `authenticationDigits`, mutual in-session Accept/Reject, `PING`/`PONG` only. Nothing saved to disk. | Implemented; founder reported two-phone connection, matching digits **`7442`**, and bidirectional `PING`/`PONG` (offline/airplane-mode and disconnect/reconnect still unverified). |
-| **Persistent local device identity** | This phone's own P-256 key in Android Keystore + public metadata in `noBackupFilesDir` SQLite (`This Device` card). Does **not** trust any remote peer. | Implemented (Task 3.3C, `0290465`); CI run [52319876574](https://github.com/Prem759-0/Project-link/actions/runs/52319876574) passed `54/54` JVM & `3/3` API 35 emulator tests. **Physical-device persistence verification is PENDING.** |
+| **Temporary Nearby sessions** | Ephemeral `LINK-Temp-XXXX` name, 4-digit `authenticationDigits`, mutual in-session Accept/Reject, `LINKPROTO` v2 `PING`/`PONG` with `sessionId` correlation (v1 incompatible). Nothing saved to disk. | Hardened (Tasks 3.3E & 3.3E.1, `f94b91c`); CI runs `52341365421` & `52341374854` passed `67/67` JVM & `3/3` API 35 emulator tests. Earlier v1 build had founder-reported two-phone connection, matching digits **`7442`**, and bidirectional `PING`/`PONG`. v2 on real phones, offline/airplane-mode, and disconnect/reconnect remain **PENDING**. |
+| **Persistent local device identity** | This phone's own P-256 key in Android Keystore + public metadata in `noBackupFilesDir` SQLite (`This Device` card). Does **not** trust any remote peer. | Implemented (Task 3.3C, `0290465`); verified in CI runs `52319876574`, `52341365421`, and `52341374854` (`3/3` API 35 emulator tests). **Physical-device persistence verification is PENDING.** |
 | **Persistent trusted-device pairing** | Long-term trust between two devices via QR invitation, transcript signatures, `PENDING`/`ACTIVE` reconciliation, and trusted reconnect. | **NOT implemented.** Design remains **PROPOSED — NOT YET SECURITY-APPROVED**. |
 
 ## Field-Test Status & Manual Two-Phone Physical Test Procedure
