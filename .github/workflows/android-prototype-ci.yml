@@ -79,6 +79,103 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon --stacktrace clean testDebugUnitTest assembleDebug lintDebug
 
+      - name: Validate merged debug manifest and APK permissions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+
+          candidates = sorted(
+              glob.glob("android/app/build/intermediates/merged_manifest/debug/**/AndroidManifest.xml", recursive=True)
+              + glob.glob("android/app/build/intermediates/merged_manifests/debug/**/AndroidManifest.xml", recursive=True)
+          )
+          if not candidates:
+              print("::error title=MergedManifestMissing::No merged debug AndroidManifest.xml found.")
+              sys.exit(1)
+
+          manifest_path = candidates[0]
+          print(f"Inspecting merged manifest: {manifest_path}")
+          ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+          root = ET.parse(manifest_path).getroot()
+
+          perms = {}
+          summary_parts = []
+          for elem in root.findall("uses-permission"):
+              name = elem.attrib.get(ANDROID_NS + "name", "")
+              min_sdk = elem.attrib.get(ANDROID_NS + "minSdkVersion")
+              max_sdk = elem.attrib.get(ANDROID_NS + "maxSdkVersion")
+              flags = elem.attrib.get(ANDROID_NS + "usesPermissionFlags")
+              perms[name] = (min_sdk, max_sdk, flags)
+              attrs = []
+              if min_sdk: attrs.append(f"min={min_sdk}")
+              if max_sdk: attrs.append(f"max={max_sdk}")
+              if flags: attrs.append(f"flags={flags}")
+              summary_parts.append(name.replace("android.permission.", "") + (f"({','.join(attrs)})" if attrs else ""))
+              print(f"  - {name} minSdk={min_sdk} maxSdk={max_sdk} flags={flags}")
+
+          expected = {
+              "android.permission.ACCESS_WIFI_STATE": (None, None, None),
+              "android.permission.CHANGE_WIFI_STATE": (None, None, None),
+              "android.permission.BLUETOOTH": (None, "30", None),
+              "android.permission.BLUETOOTH_ADMIN": (None, "30", None),
+              "android.permission.ACCESS_COARSE_LOCATION": (None, "32", None),
+              "android.permission.ACCESS_FINE_LOCATION": ("29", "32", None),
+              "android.permission.BLUETOOTH_ADVERTISE": ("31", None, None),
+              "android.permission.BLUETOOTH_CONNECT": ("31", None, None),
+              "android.permission.BLUETOOTH_SCAN": ("31", None, "neverForLocation"),
+              "android.permission.NEARBY_WIFI_DEVICES": ("33", None, "neverForLocation"),
+          }
+
+          errors = []
+          for perm_name, exp in expected.items():
+              if perm_name not in perms:
+                  errors.append(f"Missing required permission: {perm_name}")
+                  continue
+              actual = perms[perm_name]
+              if actual != exp:
+                  errors.append(f"Unexpected attributes for {perm_name}: expected min/max/flags={exp}, got {actual}")
+
+          # Check forbidden permissions are absent
+          for bad in (
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MANAGE_EXTERNAL_STORAGE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "android.permission.ACCESS_LOCAL_NETWORK",
+          ):
+              if bad in perms:
+                  errors.append(f"Unexpected forbidden/deferred permission present: {bad}")
+
+          summary_line = ", ".join(summary_parts)
+          print(f"::notice title=Merged Manifest Permissions::{summary_line}")
+          if errors:
+              for e in errors:
+                  print(f"::error title=ManifestValidationFailed::{e}")
+              sys.exit(1)
+          print("Merged manifest permission validation PASSED.")
+          PY
+
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK" || { echo "::error title=ApkMissing::Debug APK not found at $APK"; exit 1; }
+          AAPT2="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$AAPT2" ]; then
+            echo "=== aapt2 dump permissions ==="
+            APK_PERMS="$("$AAPT2" dump permissions "$APK")"
+            echo "$APK_PERMS"
+            echo "$APK_PERMS" | grep -E "uses-permission: name='android\.permission\.ACCESS_WIFI_STATE'$" || {
+              echo "::error title=ApkPermissionCheck::ACCESS_WIFI_STATE missing or restricted with maxSdkVersion in APK!"
+              exit 1
+            }
+            echo "$APK_PERMS" | grep -E "uses-permission: name='android\.permission\.CHANGE_WIFI_STATE'$" || {
+              echo "::error title=ApkPermissionCheck::CHANGE_WIFI_STATE missing or restricted with maxSdkVersion in APK!"
+              exit 1
+            }
+            COMPACT="$(echo "$APK_PERMS" | tr '\n' ' ' | cut -c1-1200)"
+            echo "::notice title=APK Permissions (aapt2)::$COMPACT"
+          else
+            echo "::warning title=Aapt2Missing::aapt2 not found; skipped binary APK permission dump."
+          fi
+
       - name: Summarize test, lint, and APK results
         if: always()
         run: |
@@ -186,5 +283,14 @@ jobs:
         with:
           name: android-test-and-lint-reports
           path: android/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload merged debug manifest artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-merged-debug-manifest
+          path: android/app/build/intermediates/merged_manifests/debug/
           if-no-files-found: ignore
           retention-days: 14

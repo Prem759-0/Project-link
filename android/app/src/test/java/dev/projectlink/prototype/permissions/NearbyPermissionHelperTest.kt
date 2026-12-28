@@ -71,6 +71,15 @@ class NearbyPermissionHelperTest {
     }
 
     @Test
+    fun wifiStateNormalPermissions_areNeverRequestedAtRuntime() {
+        (26..35).forEach { sdk ->
+            val perms = NearbyPermissionHelper.requiredRuntimePermissions(sdk)
+            assertFalse(perms.contains(Manifest.permission.ACCESS_WIFI_STATE))
+            assertFalse(perms.contains(Manifest.permission.CHANGE_WIFI_STATE))
+        }
+    }
+
+    @Test
     fun describeMissingCapability_explainsUnavailableFeature() {
         val message = NearbyPermissionHelper.describeMissingCapability(
             deniedPermissions = listOf(Manifest.permission.NEARBY_WIFI_DEVICES),

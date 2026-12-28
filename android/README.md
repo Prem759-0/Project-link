@@ -45,7 +45,7 @@ Aligned with Google's official Nearby Connections setup documentation (`https://
 | Android 10–11 (API 29–30) | `ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION` (`BLUETOOTH` / `BLUETOOTH_ADMIN` are install-time) |
 | Android 8.0–9 (API 26–28) | `ACCESS_COARSE_LOCATION` only (`BLUETOOTH` / `BLUETOOTH_ADMIN` are install-time) |
 
-`ACCESS_WIFI_STATE` and `CHANGE_WIFI_STATE` are capped at `maxSdkVersion="32"` in the manifest. `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, and `BLUETOOTH_CONNECT` carry `minSdkVersion="31"`. `NEARBY_WIFI_DEVICES` carries `minSdkVersion="33"`.
+`ACCESS_WIFI_STATE` and `CHANGE_WIFI_STATE` are **normal (install-time) permissions** declared **without** `maxSdkVersion` so they remain granted on Android 13+ (API 33–35+); capping them at `maxSdkVersion="32"` caused `8032: MISSING_PERMISSION_ACCESS_WIFI_STATE` on real Android 13+ devices (and exposes `8033: MISSING_PERMISSION_CHANGE_WIFI_STATE`). Neither is requested in a runtime dialog. `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, and `BLUETOOTH_CONNECT` carry `minSdkVersion="31"`. `NEARBY_WIFI_DEVICES` carries `minSdkVersion="33"`. Legacy `BLUETOOTH`/`BLUETOOTH_ADMIN` remain capped at `maxSdkVersion="30"`, and location permissions remain capped at `maxSdkVersion="32"`.
 
 ### Future Android 17 (API 37) Consideration
 
