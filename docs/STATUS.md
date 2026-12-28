@@ -1,10 +1,10 @@
 # Status
 
-- **Current phase:** Phase 1 preparation — persistent trusted-device pairing design (Task 3.3A)
-- **Current task:** Task 3.3A — codebase audit and persistent trusted-device pairing design (design only; no code implemented)
-- **Completed:** Task 3.0–3.1E Android Nearby Connections prototype (`feat/android-nearby-prototype`), real-device `8032` fix (`2814ba4`, CI run `52274896702`), and two-phone offline PING/PONG verification reported by founder. Drafted [PERSISTENT_TRUSTED_PAIRING_DESIGN.md](PERSISTENT_TRUSTED_PAIRING_DESIGN.md).
-- **In progress:** Waiting for Claude security review and ChatGPT architecture decisions on Task 3.3A before starting Task 3.3B.
-- **Blockers:** Claude security review of [PERSISTENT_TRUSTED_PAIRING_DESIGN.md](PERSISTENT_TRUSTED_PAIRING_DESIGN.md) and ChatGPT protocol decision (Option A vs Option B) must finish before Task 3.3B implementation.
-- **Important risks:** Nearby `rawAuthenticationToken` binding vs TLS 1.3 mTLS trade-off is unreviewed; Android 12+ D2D backup rules need explicit exclusion XML before persisting trust; Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
-- **Next task:** Route [PERSISTENT_TRUSTED_PAIRING_DESIGN.md](PERSISTENT_TRUSTED_PAIRING_DESIGN.md) to Claude for security review and to ChatGPT for decisions in Section 12. Do not implement Task 3.3B yet.
+- **Current phase:** Phase 1 foundations — Android runtime verification (Task 3.3B-D)
+- **Current task:** Task 3.3B-D — full P-256 parameter validation, bidirectional SQLite revocation constraints, and Android instrumentation tests (Keystore + SQLiteOpenHelper) on an Android API 35 emulator in CI
+- **Completed:** Task 3.0–3.1E Android Nearby Connections prototype (`feat/android-nearby-prototype`), real-device `8032` fix (`2814ba4`, CI run `52274896702`), Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` + backup exclusions) implemented and hardened at commit `755589f` (CI run `52297814408`: 41/41 JVM unit tests passed, 0 lint errors, 28 warnings).
+- **In progress:** Android runtime / instrumentation validation for real Android Keystore and `SQLiteOpenHelper` behavior (Task 3.3B-D).
+- **Blockers:** Persistent pairing protocol and QR pairing screens remain **PROPOSED — NOT YET SECURITY-APPROVED** and are blocked from implementation pending ChatGPT/Claude approval.
+- **Important risks:** Physical-device validation of Keystore StrongBox/TEE/`HARDWARE_BACKED_UNKNOWN` and Android device-to-device (D2D) backup migration remain outstanding; Nearby `getRawAuthenticationToken()` contract is undocumented across Play Services versions; Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
+- **Next task:** Review Task 3.3B-D emulator instrumentation CI results, complete physical-device verification of Keystore/SQLite/D2D migration, and wait for ChatGPT/Claude sign-off before approving any QR pairing protocol implementation.
 - **Last updated:** 2026-12-28

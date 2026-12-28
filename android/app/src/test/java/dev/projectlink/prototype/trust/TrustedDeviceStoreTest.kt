@@ -38,6 +38,8 @@ class TrustedDeviceStoreTest {
         assertTrue(allSql.contains("UNIQUE"))
         assertTrue(allSql.contains("PAIRING_HASH BLOB NOT NULL"))
         assertTrue(allSql.contains("CAPABILITIES_JSON TEXT NOT NULL DEFAULT '{}' CHECK (CAPABILITIES_JSON IN ('{}', '{\"PING_PONG\":TRUE}'))"))
+        assertTrue(allSql.contains("STATUS = 'REVOKED' AND REVOKED_AT_EPOCH_MS IS NOT NULL AND REVOKED_REASON IS NOT NULL"))
+        assertTrue(allSql.contains("STATUS != 'REVOKED' AND REVOKED_AT_EPOCH_MS IS NULL AND REVOKED_REASON IS NULL"))
     }
 
     @Test

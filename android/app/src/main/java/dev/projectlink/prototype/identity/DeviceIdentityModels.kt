@@ -1,10 +1,15 @@
 package dev.projectlink.prototype.identity
 
+import java.math.BigInteger
+import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.PublicKey
 import java.security.interfaces.ECPublicKey
+import java.security.spec.ECFieldFp
+import java.security.spec.ECGenParameterSpec
 import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
 import java.security.spec.X509EncodedKeySpec
 
 /**
@@ -107,7 +112,6 @@ object IdentityFingerprint {
     const val SIGNATURE_ALGORITHM: String = "SHA256withECDSA"
     const val DEFAULT_KEYSTORE_ALIAS: String = "dev.projectlink.identity.device_key.v1"
 
-    private const val P256_FIELD_BIT_LENGTH = 256
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     /** Canonical SHA-256 fingerprint over DER-encoded X.509 SubjectPublicKeyInfo (64 lowercase hex chars). */
@@ -132,11 +136,19 @@ object IdentityFingerprint {
             value.all { it in '0'..'9' || it in 'a'..'f' }
     }
 
+    private val STANDARD_P256_PARAMS: ECParameterSpec by lazy {
+        AlgorithmParameters.getInstance("EC").run {
+            init(ECGenParameterSpec(P256_CURVE_NAME))
+            getParameterSpec(ECParameterSpec::class.java)
+        }
+    }
+
     /**
      * Validates that [spkiDer] is a canonical DER-encoded X.509 SubjectPublicKeyInfo
-     * for an elliptic-curve public key on NIST P-256 (`secp256r1`).
+     * for an elliptic-curve public key on NIST P-256 (`secp256r1`) with a valid curve point.
      *
-     * Rejects RSA, P-384, P-521, malformed encodings, and non-matching re-encodings.
+     * Rejects RSA, P-384, P-521, malformed encodings, altered curve parameters,
+     * invalid/off-curve points, point at infinity, and non-matching re-encodings.
      */
     fun validateP256SpkiDer(spkiDer: ByteArray): Result<ECPublicKey> {
         if (spkiDer.isEmpty()) {
@@ -152,8 +164,12 @@ object IdentityFingerprint {
             val params: ECParameterSpec = ecKey.params
             if (!isNistP256(params)) {
                 throw IllegalArgumentException(
-                    "Unsupported EC curve (expected NIST P-256 / secp256r1)."
+                    "Unsupported EC curve (expected exact NIST P-256 / secp256r1 parameters)."
                 )
+            }
+
+            if (!isValidPointOnCurve(ecKey.w, STANDARD_P256_PARAMS)) {
+                throw IllegalArgumentException("EC public-key point is invalid for NIST P-256.")
             }
 
             // Ensure byte-level canonical SPKI encoding matches what JCA produces.
@@ -170,13 +186,41 @@ object IdentityFingerprint {
     /** Constant-time check comparing two equal-length byte arrays. */
     fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean = MessageDigest.isEqual(a, b)
 
-    private fun isNistP256(params: ECParameterSpec): Boolean {
-        val fieldSize = params.curve.field.fieldSize
-        if (fieldSize != P256_FIELD_BIT_LENGTH) return false
-        // NIST P-256 (secp256r1) curve order n (FIPS 186-4 / SEC 2).
-        val expectedOrder = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
-        val actualOrder = params.order.toString(16).lowercase().padStart(64, '0')
-        return actualOrder == expectedOrder
+    /**
+     * Compares every domain parameter against the standard JCA `secp256r1` specification:
+     * prime field type & prime, coefficients a & b, generator point (gx, gy), order n, and cofactor h.
+     */
+    internal fun isNistP256(params: ECParameterSpec): Boolean {
+        val standard = STANDARD_P256_PARAMS
+        val candidateField = params.curve.field as? ECFieldFp ?: return false
+        val standardField = standard.curve.field as? ECFieldFp ?: return false
+
+        return candidateField.fieldSize == standardField.fieldSize &&
+            candidateField.p == standardField.p &&
+            params.curve.a == standard.curve.a &&
+            params.curve.b == standard.curve.b &&
+            params.generator == standard.generator &&
+            params.order == standard.order &&
+            params.cofactor == standard.cofactor
+    }
+
+    /**
+     * Verifies that [point] is not the point at infinity, has coordinates in `[0, p - 1]`,
+     * and satisfies the short Weierstrass equation `y^2 == x^3 + ax + b (mod p)` on [curveParams].
+     */
+    internal fun isValidPointOnCurve(point: ECPoint, curveParams: ECParameterSpec): Boolean {
+        if (point == ECPoint.POINT_INFINITY) return false
+        val field = curveParams.curve.field as? ECFieldFp ?: return false
+        val p = field.p
+        val x = point.affineX ?: return false
+        val y = point.affineY ?: return false
+        if (x < BigInteger.ZERO || x >= p || y < BigInteger.ZERO || y >= p) return false
+
+        val lhs = y.multiply(y).mod(p)
+        val xCubed = x.multiply(x).mod(p).multiply(x).mod(p)
+        val ax = curveParams.curve.a.multiply(x).mod(p)
+        val rhs = xCubed.add(ax).add(curveParams.curve.b).mod(p)
+        return lhs == rhs
     }
 
     internal fun bytesToLowerHex(bytes: ByteArray): String {

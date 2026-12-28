@@ -378,6 +378,10 @@ object TrustRecordValidator {
                 require(record.revokedAtEpochMs != null && record.revokedReason != null) {
                     "REVOKED record must carry revoked_at_epoch_ms and revoked_reason."
                 }
+            } else {
+                require(record.revokedAtEpochMs == null && record.revokedReason == null) {
+                    "${record.status} record must not carry revocation metadata."
+                }
             }
         }
     }

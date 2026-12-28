@@ -107,7 +107,7 @@ class SqliteTrustedDeviceStore private constructor(
                     val values = ContentValues().apply {
                         put(TrustedDeviceSchema.COL_LOCAL_DEVICE_ID, validated.deviceId)
                         put(TrustedDeviceSchema.COL_LOCAL_KEYSTORE_ALIAS, validated.keystoreAlias)
-                        put(TrustedDeviceSchema.COL_LOCAL_SPKI_DER, validated.publicKeySpkiDer)
+                        put(TrustedDeviceSchema.COL_LOCAL_SPKI_DER, validated.publicKeySpkiDer.copyOf())
                         put(TrustedDeviceSchema.COL_LOCAL_FINGERPRINT, validated.publicKeyFingerprint)
                         put(TrustedDeviceSchema.COL_LOCAL_SECURITY_LEVEL, validated.securityLevel.name)
                         put(TrustedDeviceSchema.COL_LOCAL_DISPLAY_NAME, validated.displayName)
@@ -216,11 +216,11 @@ class SqliteTrustedDeviceStore private constructor(
                     val values = ContentValues().apply {
                         put(TrustedDeviceSchema.COL_PEER_FINGERPRINT, record.publicKeyFingerprint)
                         put(TrustedDeviceSchema.COL_PEER_DEVICE_ID, record.deviceId)
-                        put(TrustedDeviceSchema.COL_PEER_SPKI_DER, record.publicKeySpkiDer)
+                        put(TrustedDeviceSchema.COL_PEER_SPKI_DER, record.publicKeySpkiDer.copyOf())
                         put(TrustedDeviceSchema.COL_PEER_DISPLAY_LABEL, record.displayLabel)
                         put(TrustedDeviceSchema.COL_PEER_PLATFORM, record.platform)
                         put(TrustedDeviceSchema.COL_PEER_PROTOCOL_VERSION, record.pairingProtocolVersion)
-                        put(TrustedDeviceSchema.COL_PEER_PAIRING_HASH, record.pairingHash)
+                        put(TrustedDeviceSchema.COL_PEER_PAIRING_HASH, record.pairingHash.copyOf())
                         put(TrustedDeviceSchema.COL_PEER_STATUS, TrustStatus.PENDING.dbValue)
                         put(TrustedDeviceSchema.COL_PEER_CREATED_AT, record.createdAtEpochMs)
                         putNull(TrustedDeviceSchema.COL_PEER_LAST_SEEN_AT)
@@ -561,6 +561,28 @@ class SqliteTrustedDeviceStore private constructor(
                 parent.mkdirs()
             }
             return dbFile
+        }
+
+        /**
+         * Test-only factory creating an isolated SQLite database strictly inside
+         * `context.noBackupFilesDir/project_link_trust/` without touching the production DB.
+         */
+        internal fun createForTesting(context: Context, testDbFileName: String): SqliteTrustedDeviceStore {
+            require(testDbFileName.endsWith(".db")) { "Test DB filename must end with .db." }
+            require(testDbFileName != TrustedDeviceSchema.DATABASE_NAME) {
+                "Test DB must not collide with the production database filename."
+            }
+            require(!testDbFileName.contains('/') && !testDbFileName.contains('\\') && !testDbFileName.contains("..")) {
+                "Test DB filename must not contain path separators or traversal sequences."
+            }
+            val root = context.applicationContext.noBackupFilesDir.canonicalFile
+            val candidate = File(File(root, TrustedDeviceSchema.NO_BACKUP_SUBDIR), testDbFileName).canonicalFile
+            val prefix = if (root.path.endsWith(File.separator)) root.path else root.path + File.separator
+            require(candidate.path.startsWith(prefix)) { "Test DB path escaped noBackupFilesDir." }
+            return SqliteTrustedDeviceStore(
+                context = context.applicationContext,
+                dbFile = ensureParentDir(candidate),
+            )
         }
     }
 }

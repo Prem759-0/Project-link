@@ -88,6 +88,93 @@ class DeviceIdentityProviderTest {
     }
 
     @Test
+    fun validateP256SpkiDer_rejectsNonCanonicalTrailingBytesAndAlteredPoint() {
+        val valid = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair().public as java.security.interfaces.ECPublicKey
+        val spki = valid.encoded
+
+        // Non-canonical encoding: extra trailing byte appended.
+        assertTrue(IdentityFingerprint.validateP256SpkiDer(spki + byteArrayOf(0x00)).isFailure)
+
+        // Valid curve params for point-on-curve verification.
+        val stdParams = valid.params
+        assertTrue(IdentityFingerprint.isValidPointOnCurve(valid.w, stdParams))
+
+        // Point at infinity rejected.
+        assertFalse(IdentityFingerprint.isValidPointOnCurve(java.security.spec.ECPoint.POINT_INFINITY, stdParams))
+
+        // Off-curve point (y + 1 mod p) rejected.
+        val p = (stdParams.curve.field as java.security.spec.ECFieldFp).p
+        val offCurve = java.security.spec.ECPoint(valid.w.affineX, valid.w.affineY.add(java.math.BigInteger.ONE).mod(p))
+        assertFalse(IdentityFingerprint.isValidPointOnCurve(offCurve, stdParams))
+    }
+
+    @Test
+    fun isNistP256_rejectsSameFieldSizeAndOrderWhenOtherParametersDiffer() {
+        val std = (KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair().public as java.security.interfaces.ECPublicKey).params
+        val stdField = std.curve.field as java.security.spec.ECFieldFp
+
+        assertTrue(IdentityFingerprint.isNistP256(std))
+
+        // Altered field prime (same 256-bit field size and exact same order).
+        val wrongPrimeCurve = java.security.spec.EllipticCurve(
+            java.security.spec.ECFieldFp(stdField.p.subtract(java.math.BigInteger.ONE)),
+            std.curve.a,
+            std.curve.b,
+        )
+        assertFalse(
+            IdentityFingerprint.isNistP256(
+                java.security.spec.ECParameterSpec(wrongPrimeCurve, std.generator, std.order, std.cofactor)
+            )
+        )
+
+        // Altered coefficient a (same field & order).
+        val wrongACurve = java.security.spec.EllipticCurve(
+            stdField,
+            std.curve.a.add(java.math.BigInteger.ONE),
+            std.curve.b,
+        )
+        assertFalse(
+            IdentityFingerprint.isNistP256(
+                java.security.spec.ECParameterSpec(wrongACurve, std.generator, std.order, std.cofactor)
+            )
+        )
+
+        // Altered coefficient b (same field & order).
+        val wrongBCurve = java.security.spec.EllipticCurve(
+            stdField,
+            std.curve.a,
+            std.curve.b.add(java.math.BigInteger.ONE),
+        )
+        assertFalse(
+            IdentityFingerprint.isNistP256(
+                java.security.spec.ECParameterSpec(wrongBCurve, std.generator, std.order, std.cofactor)
+            )
+        )
+
+        // Altered generator point (same field, curve, and order).
+        val wrongGenerator = java.security.spec.ECPoint(
+            std.generator.affineX.add(java.math.BigInteger.ONE),
+            std.generator.affineY,
+        )
+        assertFalse(
+            IdentityFingerprint.isNistP256(
+                java.security.spec.ECParameterSpec(std.curve, wrongGenerator, std.order, std.cofactor)
+            )
+        )
+
+        // Altered cofactor (same field, curve, generator, and order).
+        assertFalse(
+            IdentityFingerprint.isNistP256(
+                java.security.spec.ECParameterSpec(std.curve, std.generator, std.order, 2)
+            )
+        )
+    }
+
+    @Test
     fun missingKeyWithPersistedRecord_doesNotAutoRegenerate() {
         val backend = FakeIdentityKeyBackend()
         val provider = DefaultDeviceIdentityProvider(backend)
