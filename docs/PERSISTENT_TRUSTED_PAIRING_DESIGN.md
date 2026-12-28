@@ -21,11 +21,11 @@ Verified implementation status on `feat/android-nearby-prototype` (Revision 2 de
 
 | Capability | Status | Evidence |
 | --- | --- | --- |
-| Offline Nearby Connections (`P2P_POINT_TO_POINT`) | **Verified (code + CI + 2 real phones)** | `NearbyConnectionsAdapter.kt` |
+| Nearby Connections (`P2P_POINT_TO_POINT`) transport | **Implementation + automated CI verified** (`52341365421` & `52341374854`; emulator tests do **not** prove physical offline connectivity). Earlier founder-reported two-phone **`LINKPROTO` v1** test passed basic connect/digits `7442`/bidirectional `PING`/`PONG`. **Offline / airplane-mode physical verification: PENDING.** | `NearbyConnectionsAdapter.kt` |
 | Ephemeral non-identifying names (`LINK-Temp-XXXX`) | **Verified (code + unit test)** | `TemporaryDeviceName` in `PingPongProtocol.kt` |
-| 4-digit Nearby prompt (`authenticationDigits`) & mutual Accept/Reject | **Verified (code + 2 real phones)** | `NearbyConnectionsAdapter.kt`, `PrototypeViewModel.kt` |
+| 4-digit Nearby prompt (`authenticationDigits`) & mutual Accept/Reject | **Verified (code + earlier `LINKPROTO` v1 two-phone test; v2 physical check PENDING)** | `NearbyConnectionsAdapter.kt`, `PrototypeViewModel.kt` |
 | Strict `LINKPROTO\|2\|PING/PONG` framing with 16-hex `sessionId` correlation (≤1,024 B; v1 rejected as incompatible) | **Verified (code + CI `52341365421` & `52341374854`: 67/67 JVM; real-device v2 check PENDING)** | `PingPongProtocol.kt`, `PingPongProtocolTest.kt` |
-| Normal Wi-Fi permissions (no `maxSdkVersion="32"` on `ACCESS_WIFI_STATE` / `CHANGE_WIFI_STATE`) | **Verified (CI `52274896702` + `aapt2` + 2 real phones)** | `AndroidManifest.xml` |
+| Normal Wi-Fi permissions (no `maxSdkVersion="32"` on `ACCESS_WIFI_STATE` / `CHANGE_WIFI_STATE`) | **Verified (CI `52274896702` + `aapt2` + earlier `LINKPROTO` v1 two-phone retest)** | `AndroidManifest.xml` |
 | Version-aware runtime permissions (API 26–35; no location on 33+) | **Verified (code + 6 unit tests)** | `NearbyPermissionHelper.kt` |
 | Transport abstraction (`LocalTransport`) | **Verified (code)** | `LocalTransport.kt` |
 | Task 3.3B-1: `DeviceIdentityProvider` (Keystore P-256) | **Verified (JVM + API 35 emulator CI `52300554285`)** | `identity/` package |

@@ -1,6 +1,6 @@
 # Project LINK — Android Nearby Connectivity Prototype (Task 3.0)
 
-Status: **Tasks 3.3C, 3.3E, and 3.3E.1 complete (`f94b91c8ec9d5468c53303c1c3e3689c4257a748`; 12 commits ahead of `main`, 0 behind at inspected baseline; PR #1 open and unmerged). CI runs [52341365421](https://github.com/Prem759-0/Project-link/actions/runs/52341365421) and [52341374854](https://github.com/Prem759-0/Project-link/actions/runs/52341374854) succeeded on both jobs: `67/67` JVM unit tests, `3/3` API 35 AOSP emulator instrumentation tests, `0` lint errors, `34` warnings, and merged-manifest / `aapt2` APK permission checks passed. Temporary protocol is now `LINKPROTO` v2 (`sessionId` correlation; incompatible with v1 APKs). Physical-device milestone checks remain PENDING. Permanent pairing, QR scanning, trusted reconnect, and file transfer are NOT implemented; QR pairing remains PROPOSED — NOT YET SECURITY-APPROVED.**
+Status: **Tasks 3.3C, 3.3E, 3.3E.1, and 3.3E.2 complete (`937c0732de2ea96e3bc0ac17c3d4aa32e580372a`; 13 commits ahead of `main`, 0 behind at inspected baseline; PR #1 open and unmerged). CI runs [52341365421](https://github.com/Prem759-0/Project-link/actions/runs/52341365421) and [52341374854](https://github.com/Prem759-0/Project-link/actions/runs/52341374854) succeeded on both jobs for code commit `f94b91c`: `67/67` JVM unit tests, `3/3` API 35 AOSP emulator instrumentation tests, `0` lint errors, `34` warnings, and merged-manifest / `aapt2` APK permission checks passed. Temporary protocol is now `LINKPROTO` v2 (`sessionId` correlation; incompatible with v1 APKs). Emulator CI does NOT prove physical offline connectivity; physical-device milestone checks (including `LINKPROTO` v2 and offline/airplane-mode) remain PENDING. Permanent pairing, QR scanning, trusted reconnect, and file transfer are NOT implemented; QR pairing remains PROPOSED — NOT YET SECURITY-APPROVED.**
 
 This module is a small proof-of-concept verifying whether two physical Android phones can:
 
@@ -39,7 +39,7 @@ The hosted workflow [Android Prototype CI](../.github/workflows/android-prototyp
 - **Automated CI on Android changes:** GitHub Actions runs build, JVM unit tests, lint, and API 35 AOSP emulator instrumentation tests after Android code changes.
 - **Milestone-based physical testing:** Physical-device testing is performed at **planned milestone acceptance checkpoints**, not after every development task.
 - **No per-task APK installs required:** The founder does **not** need to download and install a new APK after every task; APK artifacts remain available in GitHub Actions for milestone acceptance testing.
-- **Next steps:** Documentation closeout (Task 3.3E.2), independent pairing security review, ChatGPT review (PR #1 remains open and unmerged), and planned two-phone acceptance testing using matching `LINKPROTO` v2 APKs. Permanent pairing, QR scanning, trusted reconnect, and file transfer are **not implemented**; QR pairing remains **PROPOSED — NOT YET SECURITY-APPROVED**.
+- **Next steps:** Claude Account 1 pairing security review, ChatGPT independent review, planned two-phone `LINKPROTO` v2 device acceptance testing (using matching APKs), and PR #1 final review (PR #1 remains open and unmerged). Permanent pairing, QR scanning, trusted reconnect, and file transfer are **not implemented**; QR pairing remains **PROPOSED — NOT YET SECURITY-APPROVED**.
 
 ## Permissions Requested
 
@@ -79,9 +79,10 @@ Each installation now bootstraps its own persistent P-256 (`secp256r1`) device i
 
 ## Field-Test Status & Manual Two-Phone Physical Test Procedure
 
-### Founder-Reported Two-Phone Test
+### Founder-Reported Two-Phone Test (Earlier `LINKPROTO` v1 Build Only)
 
-- **Reported passing:** Both physical phones connected via Nearby Connections, matched authentication digits **`7442`**, and exchanged `PING`/`PONG` in **both directions**. Temporary `PING`/`PONG` sessions do **not** create trusted-device relationships.
+- **Reported passing on the earlier `LINKPROTO` v1 build:** Both physical phones connected via Nearby Connections, matched authentication digits **`7442`**, and exchanged `PING`/`PONG` in **both directions**. Temporary `PING`/`PONG` sessions do **not** create trusted-device relationships.
+- **Not verified by that earlier v1 test:** `LINKPROTO` v2 physical-device operation, offline/airplane-mode-only connectivity, disconnect/reconnect cycles, persistent local device identity reuse, and persistent trusted pairing.
 
 ### Pending Physical-Device Milestone Checks (Deferred to Planned Acceptance Checkpoint)
 

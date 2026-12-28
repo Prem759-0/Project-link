@@ -1,8 +1,8 @@
 # Status
 
-- **Current phase:** Phase 1 foundations — Tasks 3.3C, 3.3E, and 3.3E.1 complete; PR #1 open & unmerged; awaiting documentation closeout, independent security review, and ChatGPT review
-- **Current task:** Task 3.3E.2 documentation synchronization and PR #1 closeout preparation (no merge)
-- **Repository baseline (pre-3.3E.2):** Branch `feat/android-nearby-prototype`, commit `f94b91c8ec9d5468c53303c1c3e3689c4257a748` (**12 commits ahead of `main`, 0 behind** at inspected baseline). **PR #1 is open and has NOT been merged.**
+- **Current phase:** Phase 1 foundations — Tasks 3.3C, 3.3E, 3.3E.1, and 3.3E.2 complete; PR #1 open & unmerged; awaiting security review and ChatGPT review
+- **Current task:** Task 3.3E.3 final documentation accuracy audit (no merge)
+- **Inspected repository baseline (pre-3.3E.3):** Branch `feat/android-nearby-prototype`, commit `937c0732de2ea96e3bc0ac17c3d4aa32e580372a` (**13 commits ahead of `main`, 0 behind** at inspected baseline). **PR #1 is open and has NOT been merged.**
 - **Completed:**
   - Task 3.0–3.1E Android Nearby Connections prototype (`feat/android-nearby-prototype`).
   - Real-device `8032` fix (`2814ba4`, CI run `52274896702`).
@@ -12,6 +12,7 @@
   - Task 3.3D milestone-based testing policy (`5cfee56`, CI run [52334581988](https://github.com/Prem759-0/Project-link/actions/runs/52334581988): success).
   - **Task 3.3E temporary session reliability & state-machine hardening** (`4bfbdfc`, CI run [52338246501](https://github.com/Prem759-0/Project-link/actions/runs/52338246501): 63/63 JVM tests, 3/3 API 35 emulator tests, 0 lint errors, 34 warnings).
   - **Task 3.3E.1 `PING`/`PONG` v2 correlation & connection race fixes** (`f94b91c8ec9d5468c53303c1c3e3689c4257a748`, CI runs [52341365421](https://github.com/Prem759-0/Project-link/actions/runs/52341365421) and [52341374854](https://github.com/Prem759-0/Project-link/actions/runs/52341374854) — **both jobs successful**: **67/67 JVM tests**, **3/3 API 35 AOSP emulator instrumentation tests**, **0 lint errors**, **34 warnings**, merged-manifest & `aapt2` APK permission checks passed, debug APK artifact uploaded).
+  - **Task 3.3E.2 documentation synchronization** (`937c0732de2ea96e3bc0ac17c3d4aa32e580372a`).
 - **Wire protocol status (`LINKPROTO` v2):** Temporary `PING`/`PONG` protocol is now **`LINKPROTO` v2** with 16-character lowercase hex `sessionId` correlation, explicit protocol versioning, and strict timestamp matching. **`LINKPROTO` v1 and v2 debug APKs are incompatible** — both phones must run the same protocol version during physical testing.
 - **Not implemented:** Permanent trusted-device pairing, QR pairing/scanning, trusted reconnect, and file transfer are **not implemented**.
 - **Testing policy (founder-approved):**
@@ -29,8 +30,8 @@
 - **Blockers:** Persistent trusted-device pairing and QR pairing screens remain **PROPOSED — NOT YET SECURITY-APPROVED** (QR pairing is **not implemented**) and are blocked pending independent security review and ChatGPT approval.
 - **Important risks:** All physical-device milestone checks above remain outstanding; `LINKPROTO` v1/v2 APKs are mutually incompatible; Nearby `getRawAuthenticationToken()` contract is undocumented across Play Services versions; Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
 - **Next steps:**
-  1. Documentation closeout (Task 3.3E.2).
-  2. Independent pairing security review (Claude) covering Revision 2 unresolved items `U-1`–`U-6`.
-  3. ChatGPT architecture & PR #1 review.
-  4. Planned two-phone physical-device acceptance testing (using matching `LINKPROTO` v2 CI APK artifacts).
+  1. Claude Account 1 pairing security review (covering Revision 2 unresolved items `U-1`–`U-6`).
+  2. ChatGPT independent review.
+  3. Planned two-phone `LINKPROTO` v2 device acceptance testing (using matching CI APK artifacts).
+  4. PR #1 final review (PR #1 remains **open and unmerged**).
 - **Last updated:** 2026-12-28
