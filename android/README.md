@@ -1,6 +1,6 @@
 # Project LINK — Android Nearby Connectivity Prototype (Task 3.0)
 
-Status: **Android prototype compiles and passes JVM unit tests, API 35 AOSP emulator instrumentation tests, lint, and APK permission validation on GitHub Actions (baseline `d5d9ade`, CI run `52300554285`). Task 3.3C integrates each phone's persistent local LINK device identity (`This Device` card) without implementing peer pairing.**
+Status: **Task 3.3C implementation complete (`0290465`, CI run [52319876574](https://github.com/Prem759-0/Project-link/actions/runs/52319876574)): `54/54` JVM unit tests, `3/3` API 35 AOSP emulator instrumentation tests, `0` lint errors, `34` warnings, and merged-manifest / `aapt2` APK permission checks passed. Physical-device identity persistence verification is PENDING. Persistent trusted-device pairing and QR pairing remain PROPOSED — NOT YET SECURITY-APPROVED.**
 
 This module is a small proof-of-concept verifying whether two physical Android phones can:
 
@@ -61,6 +61,14 @@ Each installation now bootstraps its own persistent P-256 (`secp256r1`) device i
 - Fails closed without silently regenerating or overwriting on missing/invalidated keys, transient Keystore failures, database errors, or metadata mismatches.
 - Home displays a **This Device** card with status, shortened `dev_…` ID, honest `KeySecurityLevel`, created vs reused state, and error notice. No private keys, full SPKI bytes, or secrets are displayed.
 - Zero trusted peers are created automatically. Persistent trusted pairing and QR pairing remain **PROPOSED — NOT YET SECURITY-APPROVED** and are not implemented.
+
+### Three Distinct Concepts (Do Not Conflate)
+
+| Concept | Scope & Storage | Current Status |
+| --- | --- | --- |
+| **Temporary Nearby sessions** | Ephemeral `LINK-Temp-XXXX` name, 4-digit `authenticationDigits`, mutual in-session Accept/Reject, `PING`/`PONG` only. Nothing saved to disk. | Implemented; founder reported two-phone connection, matching digits **`7442`**, and bidirectional `PING`/`PONG` (offline/airplane-mode and disconnect/reconnect still unverified). |
+| **Persistent local device identity** | This phone's own P-256 key in Android Keystore + public metadata in `noBackupFilesDir` SQLite (`This Device` card). Does **not** trust any remote peer. | Implemented (Task 3.3C, `0290465`); CI run [52319876574](https://github.com/Prem759-0/Project-link/actions/runs/52319876574) passed `54/54` JVM & `3/3` API 35 emulator tests. **Physical-device persistence verification is PENDING.** |
+| **Persistent trusted-device pairing** | Long-term trust between two devices via QR invitation, transcript signatures, `PENDING`/`ACTIVE` reconciliation, and trusted reconnect. | **NOT implemented.** Design remains **PROPOSED — NOT YET SECURITY-APPROVED**. |
 
 ## Field-Test Status & Manual Two-Phone Physical Test Procedure
 
