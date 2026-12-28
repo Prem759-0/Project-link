@@ -1,6 +1,7 @@
 package dev.projectlink.prototype.permissions
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -23,6 +24,10 @@ import androidx.core.content.ContextCompat
  */
 object NearbyPermissionHelper {
 
+    // These permission names are compile-time String constants. Every API-specific name
+    // is returned only by the matching SDK-version branch, and the permission matrix is
+    // covered by NearbyPermissionHelperTest for API 26 through 35.
+    @SuppressLint("InlinedApi")
     fun requiredRuntimePermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String> {
         return when {
             sdkInt >= Build.VERSION_CODES.TIRAMISU -> listOf(

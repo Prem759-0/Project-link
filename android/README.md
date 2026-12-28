@@ -1,6 +1,6 @@
 # Project LINK — Android Nearby Connectivity Prototype (Task 3.0)
 
-Status: **prototype implementation written; NOT yet compiled or tested on physical Android devices in this environment.**
+Status: **Android prototype compiles and its unit tests/lint run pass on GitHub Actions; physical two-phone testing is still pending.**
 
 This module is a small proof-of-concept verifying whether two physical Android phones can:
 
@@ -15,16 +15,24 @@ It is **NOT** the production pairing system, file-transfer engine, or permanent 
 - `compileSdk = 35`, `targetSdk = 35`
 - **`minSdk = 26`** (**provisional prototype choice only** — NOT a final product decision; see [docs/AI_DECISION_LOG.md](../docs/AI_DECISION_LOG.md))
 - Pinned versions in [`gradle/libs.versions.toml`](gradle/libs.versions.toml) (no dynamic versions).
+- Gradle wrapper: **8.10.2**, committed in this repository.
 
 ## Opening & Building in Android Studio
 
-Because JDK 17+, Gradle, and the Android SDK were not installed in the authoring shell environment, generate the Gradle wrapper JAR (`gradle-wrapper.jar`) once via Android Studio or local Gradle before building:
+Install Android Studio with JDK 17+ and Android SDK Platform 35 / Build Tools 35.0.0. Open the `android/` directory in Android Studio and let Gradle sync using the checked-in wrapper.
 
-1. Open the `android/` directory in Android Studio (JDK 17+ and Android SDK 35 installed).
-2. Let Gradle sync, or run `gradle wrapper --gradle-version 8.10.2` inside `android/`.
-3. Run unit tests: `./gradlew testDebugUnitTest`
-4. Build debug APK: `./gradlew assembleDebug`
-5. Install onto two physical Android phones (USB debugging enabled).
+From a terminal in `android/`:
+
+```bash
+./gradlew --version
+./gradlew testDebugUnitTest
+./gradlew assembleDebug
+./gradlew lintDebug
+```
+
+On Windows PowerShell, use `.\gradlew.bat` instead of `./gradlew`. The wrapper downloads the pinned Gradle 8.10.2 distribution automatically. Do not regenerate or replace the wrapper as part of ordinary builds.
+
+The hosted workflow [Android Prototype CI](../.github/workflows/android-prototype-ci.yml) runs unit tests, assembles the debug APK, runs lint, and uploads the build artifacts for pushes to `feat/android-nearby-prototype`.
 
 ## Permissions Requested
 
