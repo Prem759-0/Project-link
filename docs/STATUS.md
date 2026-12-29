@@ -1,8 +1,8 @@
 # Status
 
-- **Current phase:** Phase 1 foundations & design review — Task 3.3G.2 (Revision 3.2) prepared; **PR #1 open & unmerged**
-- **Current task:** Task 3.3G.2 — Revision 3.2 pairing design (`docs/PERSISTENT_TRUSTED_PAIRING_DESIGN.md`); **third security review pending**
-- **Inspected repository baseline (pre-3.3G.2):** Branch `feat/android-nearby-prototype`, commit `bbd6283bd4b93078b27d165992063809726861ff` (**16 commits ahead of `main`, 0 behind** at inspected baseline). **PR #1 is open and has NOT been merged.**
+- **Current phase:** Phase 1 foundations & design review — Task 3.3G.3 (Revision 3.3) prepared; **PR #1 open & unmerged**
+- **Current task:** Task 3.3G.3 — Revision 3.3 corrections addressing third security review findings `F-01`–`F-13` (docs only; **re-review pending**)
+- **Inspected repository baseline (pre-3.3G.3):** Branch `feat/android-nearby-prototype`, commit `c65d0ac7f2d5b2ee439abe7713015a51d0969dd2` (**17 commits ahead of `main`, 0 behind** at inspected baseline). **PR #1 is open and has NOT been merged.**
 - **Completed:**
   - Task 3.0–3.1E Android Nearby Connections prototype (`feat/android-nearby-prototype`).
   - Real-device `8032` fix (`2814ba4`, CI run `52274896702`).
@@ -14,11 +14,11 @@
   - **Task 3.3E.1 `PING`/`PONG` v2 correlation & connection race fixes** (`f94b91c8ec9d5468c53303c1c3e3689c4257a748`, CI runs [52341365421](https://github.com/Prem759-0/Project-link/actions/runs/52341365421) and [52341374854](https://github.com/Prem759-0/Project-link/actions/runs/52341374854) — **both jobs successful**: **67/67 JVM tests**, **3/3 API 35 AOSP emulator instrumentation tests**, **0 lint errors**, **34 warnings**, merged-manifest & `aapt2` APK permission checks passed, debug APK artifact uploaded).
   - **Task 3.3E.2 documentation synchronization** (`937c0732de2ea96e3bc0ac17c3d4aa32e580372a`).
   - **Task 3.3E.3 final documentation accuracy audit** (`3d1e5790a00c18c33509de75c45a18ea9331c666`).
-  - **Claude Account 1 first adversarial security review** (2026-12-28) & **second adversarial review** (2026-12-29) completed.
-  - **Task 3.3G persistent pairing design Revision 3** (`772b7fef584938633be14e2f66a2daaec3a8d49e`) & **Task 3.3G.1 Revision 3.1** (`bbd6283bd4b93078b27d165992063809726861ff`).
-  - **Task 3.3G.2 persistent pairing design Revision 3.2** (in-memory pairing attempt, no new persisted `PENDING`, explicit `Forget`/`Revoke`/legacy `PENDING`, directional capability grants, `T` bound into `RECONNECT`, `U-10` E2E data channel; **`PROPOSED — NOT YET SECURITY-APPROVED`**).
+  - **Claude Account 1 first review** (2026-12-28), **second review** (2026-12-29), and **third independent adversarial security review** (2026-12-29, verdict **B — Approve with Changes**, findings `F-01`–`F-13`).
+  - **Task 3.3G Revision 3** (`772b7fe`), **Task 3.3G.1 Revision 3.1** (`bbd6283`), **Task 3.3G.2 Revision 3.2** (`c65d0ac`).
+  - **Task 3.3G.3 Revision 3.3** (addressed `F-01`–`F-13`, TLS 1.3 mTLS / RFC 9266 comparison, 3-gate SAS, `insertActivePeer`/`forgetActivePeer` contracts, binary `cap_list`, `COMMITTING_A` barrier, DoS-safe QR consumption, peer-ID-scoped `0x06`, Responder send ban before `0x13`; **`PROPOSED — NOT YET SECURITY-APPROVED`**).
 - **Wire protocol status (`LINKPROTO` v2):** Temporary `PING`/`PONG` protocol is **`LINKPROTO` v2** with 16-character lowercase hex `sessionId` correlation, explicit protocol versioning, and strict timestamp matching. **`LINKPROTO` v1 and v2 debug APKs are incompatible** — both phones must run the same protocol version during physical testing.
-- **Not implemented / NOT approved:** Permanent trusted-device pairing, QR pairing/scanning, `forgetActivePeer`, trusted reconnect, directional capability enforcement, end-to-end encrypted data channels, and file transfer are **not implemented**. Revision 3.2 (`LKPR`) remains **`PROPOSED — NOT YET SECURITY-APPROVED`**.
+- **Not implemented / NOT approved:** Permanent trusted-device pairing, QR pairing/scanning, TLS 1.3 mTLS, `insertActivePeer`, `forgetActivePeer`, binary `cap_list`, trusted reconnect, directional capability enforcement, end-to-end encrypted data channels, and file transfer are **not implemented**. Revision 3.3 (`LKPR`) remains **`PROPOSED — NOT YET SECURITY-APPROVED`**.
 - **Testing policy (founder-approved):**
   - GitHub Actions runs automated Android build, unit tests, lint, and API 35 AOSP emulator instrumentation tests after Android code changes.
   - Physical-device testing is performed at **planned milestone acceptance checkpoints** rather than after every individual development task.
@@ -31,15 +31,16 @@
   - Device-to-device (D2D) backup migration behavior.
   - Radio-off recovery.
   - Offline / airplane-mode-only Nearby verification.
+  - API 26–28 BLE fallback 36-byte `"LK1:"` advertisement test (`P10`, future).
 - **Blockers:**
-  - Persistent trusted-device pairing, QR pairing, trusted reconnect, and capability enforcement remain **`PROPOSED — NOT YET SECURITY-APPROVED`**.
-  - **Hard Blocker `U-1`:** `getRawAuthenticationToken()` documented contract (min length/entropy not established; no prototype exception; alternative reviewed binding mandatory if unreliable).
-  - **`U-5`:** Approve `forgetActivePeer` (`ACTIVE`-only delete), legacy `PENDING` discard UX, and tombstone preservation.
-  - **`U-10`:** End-to-end encrypted data channel for future file/screen/control payloads across Nearby, LAN, and Windows transports.
-- **Important risks:** All physical-device milestone checks above remain outstanding; `LINKPROTO` v1/v2 APKs are mutually incompatible; Nearby `getRawAuthenticationToken()` lacks documented min-length/entropy guarantees; Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
+  - Persistent trusted-device pairing, QR pairing, TLS 1.3 mTLS, trusted reconnect, and capability enforcement remain **`PROPOSED — NOT YET SECURITY-APPROVED`**.
+  - **Hard Blocker `U-1`:** Channel-binding standard (`getRawAuthenticationToken()` undocumented contract vs. recommended-to-evaluate TLS 1.3 mTLS + RFC 9266 `EXPORTER-Channel-Binding`).
+  - **Hard Gate `U-10`:** End-to-end encrypted data channel required before any file, screen, clipboard, or remote-control payloads across Nearby, LAN, and Windows/remote transports.
+  - **`U-5`:** Approve proposed `insertActivePeer`, `forgetActivePeer`, `sessionGeneration` fencing, single-writer actor, and legacy `PENDING` discard UX.
+- **Important risks:** All physical-device milestone checks above remain outstanding; `LINKPROTO` v1/v2 APKs are mutually incompatible; Nearby `getRawAuthenticationToken()` lacks documented min-length/entropy guarantees; `AndroidKeyStore` + Conscrypt TLS 1.3 delegated signing and `.NET` `SslStream` exporter support require prototyping before commitment; Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
 - **Next steps:**
-  1. **Claude Account 1 third security review** of Revision 3.2 (`docs/PERSISTENT_TRUSTED_PAIRING_DESIGN.md`).
-  2. **ChatGPT independent review** of Revision 3.2 and `U-1`–`U-10`.
+  1. **Independent security re-review (Claude Account 1 & ChatGPT)** of Revision 3.3 (`docs/PERSISTENT_TRUSTED_PAIRING_DESIGN.md`) and `U-1`–`U-10`.
+  2. Decide whether to evaluate an isolated **Option B (TLS 1.3 mTLS + RFC 9266)** technical spike before authorizing pairing implementation.
   3. Planned two-phone `LINKPROTO` v2 device acceptance testing (using matching CI APK artifacts).
   4. PR #1 final review (PR #1 remains **open and unmerged**).
 - **Last updated:** 2026-12-29
