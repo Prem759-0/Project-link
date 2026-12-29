@@ -1,11 +1,11 @@
-# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G, Revision 3)
+# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.1, Revision 3)
 
 **Status:** **PROPOSED — NOT YET SECURITY-APPROVED. PAIRING, RECONNECT & RECONCILIATION PROTOCOLS NOT IMPLEMENTED.**
-**Revision:** Revision 3 (incorporates Claude Account 1's first adversarial security review dated 2026-12-28 and ChatGPT's independent technical assessment)
+**Revision:** Revision 3 (updated in Task 3.3G.1 with ChatGPT's independent consistency corrections)
 **Author:** Antigravity (architecture documentation & foundation owner)
-**Security Reviewers (next gate):** Claude Account 1 & ChatGPT (independent re-review required before any implementation)
-**Prior External Review:** Claude approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` schema/foundations & backup exclusions). **NO pairing, QR, reconnect, or reconciliation protocol is approved.**
-**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `3d1e5790a00c18c33509de75c45a18ea9331c666` (14 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
+**Security Reviewers (next gate):** Claude Account 1 (second security review pending) & ChatGPT (independent review)
+**Prior External Review:** Claude Account 1 completed its first adversarial security review (2026-12-28) and approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` schema/foundations & backup exclusions). **NO pairing, QR, reconnect, or reconciliation protocol is approved.**
+**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `772b7fef584938633be14e2f66a2daaec3a8d49e` (15 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
 
 Related: [PAIRING.md](PAIRING.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), [MASTER_ARCHITECTURE.md](MASTER_ARCHITECTURE.md), [CONNECTIVITY_ENGINE.md](CONNECTIVITY_ENGINE.md), [API.md](API.md), [AI_DECISION_LOG.md](AI_DECISION_LOG.md), [STATUS.md](STATUS.md).
 
@@ -51,16 +51,16 @@ Revision 2's optional `raw_auth_token_or_empty` approach is **removed**. A silen
 2. **Never transmitted, logged, or persisted:** The raw token must never be placed in a wire message, written to logs/crash reports, or stored in SQLite/preferences.
 3. **Fail closed:** If `getRawAuthenticationToken()` returns `null`, is empty, or fails validation, the device must **abort the pairing/reconnect attempt immediately** with an explicit error. **Never** fall back silently to an empty byte array or to `authenticationDigits`.
 4. **Bound into canonical transcripts:** Included via `LP(raw_auth_token)` in `E`, `T`, and `R` (Sections 3 and 5).
-5. **No unverified API guarantees:** Google's public Nearby Connections API reference describes `getRawAuthenticationToken()` as a raw token intended for programmatic authentication, **without** promising a specific minimum byte length, entropy formula, or cross-version uniqueness contract.
-6. **Minimum length UNRESOLVED:** Revision 3 intentionally **does not invent a minimum byte length** (see `U-1`). Minimum acceptable length and validation rules remain **UNRESOLVED** until measured against real devices and confirmed against the official API contract.
-7. **Fallback architecture requirement (if API proves unreliable):** If physical-device or cross-version testing shows `getRawAuthenticationToken()` is absent, mismatched, or unreliable on supported Android/Play Services combinations, **silent optional binding is still prohibited**. Instead, the protocol must halt implementation until an alternative verified channel-binding mechanism is designed and approved (for example, TLS 1.3 mTLS with RFC 8446 / RFC 9266 exporter binding, or an explicit secondary out-of-band confirmation step) — tracked as `U-1`.
+5. **No unverified API guarantees:** Google's public Nearby Connections API documentation describes `getRawAuthenticationToken()` as intended for **headless / programmatic authentication**. A guaranteed **minimum byte length, entropy formula, or uniqueness property is NOT established** by the documented contract currently cited.
+6. **Minimum length UNRESOLVED (blocker `U-1`):** Revision 3 intentionally **does not invent a minimum byte length**. **No implementation may rely on an invented token length.** Minimum acceptable length and contract guarantees remain **UNRESOLVED** until verified against the official contract and supported devices.
+7. **Mandatory alternative if contract cannot be established:** If a reliable documented channel-binding guarantee cannot be established across supported Android and Google Play Services versions, **silent optional binding is strictly prohibited** — an **alternative approved channel-binding mechanism is mandatory** (for example, TLS 1.3 mTLS with RFC 8446 / RFC 9266 exporter binding, or an approved secondary out-of-band confirmation mechanism). Tracked as blocker **`U-1`**.
 
 ### 2.2 Mandatory Physical-Device Verification Plan (`PENDING` — Not Yet Run)
 
 1. **Same-connection equality:** On two physical phones connected via Nearby `P2P_POINT_TO_POINT`, compare the local `SHA-256(raw_auth_token)` (do not log raw bytes) on both endpoints; values **must** match identically.
-2. **Independent-connection distinctness:** Disconnect and establish ≥10 independent fresh connections across the same pair and across different pairs; verify whether tokens differ across every independent connection.
+2. **Preliminary independent-connection distinctness test:** Disconnect and establish ≥10 independent fresh connections across the same pair and across different pairs to check whether tokens vary across independent connections. **Note:** Ten distinct test connections are a **preliminary physical smoke test — NOT a proof of cryptographic uniqueness or entropy.**
 3. **Missing/unusable token handling:** Verify via automated/mocked adapter test (and fault injection where practical) that `null`, empty, or malformed token results fail closed cleanly with zero silent fallback.
-4. **Android & Play Services matrix:** Test across at least the project's supported span — e.g., Android 8–11 (API 26–30), Android 12–12L (API 31–32), and Android 13–15 (API 33–35) — across differing Google Play Services versions and OEM builds.
+4. **Android & Play Services matrix:** Test across supported API spans (API 26–30, API 31–32, API 33–35) across differing Google Play Services versions and OEM builds.
 5. **Three-device relay test:** Run a controlled relay test where Device M bridges two separate Nearby connections (`A ↔ M` and `M ↔ B`). Confirm `raw_auth_token(A↔M) != raw_auth_token(M↔B)` and that pairing fails closed when `M` forwards pairing messages unchanged.
 
 ---
@@ -115,9 +115,9 @@ Every receiver (Kotlin or C#/.NET) **must** reject the frame and abort the curre
 5. `body_length > 2,037` or `11 + body_length != received_bytes.size` (rejects both truncated frames and trailing bytes after `body`).
 6. Any missing field, truncated `LP(x)`, or unconsumed trailing bytes inside `body` after parsing the exact ordered field list for `msg_type`.
 7. Any fixed-length field with the wrong length (`invitation_id != 16 B`, `endpoint_tag != 16 B`, `nonce != 32 B`, `spki_sha256 != 32 B`, `pairing_hash != 32 B`, `qr_tag != 32 B`, `reason_code != 2 B`).
-8. Duplicate fields: positional binary framing forbids named maps, so duplicate fields cannot exist inside one frame; **duplicate or out-of-order messages** (receiving the same `msg_type` twice or violating the exact message sequence) **must** abort the session immediately.
+8. Duplicate fields: positional binary framing forbids named maps, so duplicate fields cannot exist inside one frame; **duplicate or out-of-order messages** — receiving the same `msg_type` more than once from the peer in the same session, or violating the exact state-machine sequence — **must** abort the session immediately (zero exceptions for any `msg_type`).
 9. Invalid UTF-8 in `unverified_display_label`, or label exceeding 120 UTF-8 bytes.
-10. Invalid `local_trust_state` string in `RECONCILE_STATE`.
+10. Invalid `local_trust_state` string in `RECONCILE_TRUST_STATE` or unapproved/non-canonical `confirmed_capabilities_json` in `RECONCILE_ACTIVE_ACK`.
 
 ### 3.4 Cryptographic Primitives & Strict Verification Rules
 
@@ -149,20 +149,22 @@ Every receiver (Kotlin or C#/.NET) **must** reject the frame and abort the curre
 
 If the locally derived role does not match the user's initiated UI role (e.g., QR issuer somehow placed an outgoing connection, or scanner accepted an incoming connection), **abort immediately**.
 
-**Registered `msg_type` Values (`uint8`):**
+**Registered `msg_type` Values (`uint8` — each permitted at most ONCE per peer per session):**
 
-| Code | Name | Direction | Mode |
-| --- | --- | --- | --- |
-| `0x01` | `PAIR_INIT` | `SCANNER → ISSUER` | `QR_FIRST_PAIR` |
-| `0x02` | `PAIR_ISSUER_HELLO` | `ISSUER → SCANNER` | `QR_FIRST_PAIR` |
-| `0x03` | `PAIR_SCANNER_PROOF` | `SCANNER → ISSUER` | `QR_FIRST_PAIR` |
-| `0x04` | `PAIR_ISSUER_PROOF` | `ISSUER → SCANNER` | `QR_FIRST_PAIR` |
-| `0x05` | `PAIR_CONSENT` | Both directions | `QR_FIRST_PAIR` |
-| `0x06` | `PAIR_ABORT` | Both directions (terminal) | Either |
-| `0x11` | `RECONNECT_INIT` | `INITIATOR → RESPONDER` | `RECONNECT` |
-| `0x12` | `RECONNECT_RESPONDER_PROOF` | `RESPONDER → INITIATOR` | `RECONNECT` |
-| `0x13` | `RECONNECT_INITIATOR_PROOF` | `INITIATOR → RESPONDER` | `RECONNECT` |
-| `0x14` | `RECONCILE_STATE` | Both directions (post-proof only) | `RECONNECT` |
+| Code | Name | Direction | Mode | Valid State Position |
+| --- | --- | --- | --- | --- |
+| `0x01` | `PAIR_INIT` | `SCANNER → ISSUER` | `QR_FIRST_PAIR` | Stage 1 (first message) |
+| `0x02` | `PAIR_ISSUER_HELLO` | `ISSUER → SCANNER` | `QR_FIRST_PAIR` | Stage 1 (after `0x01`) |
+| `0x03` | `PAIR_SCANNER_PROOF` | `SCANNER → ISSUER` | `QR_FIRST_PAIR` | Stage 2 (after Step 3) |
+| `0x04` | `PAIR_ISSUER_PROOF` | `ISSUER → SCANNER` | `QR_FIRST_PAIR` | Stage 2 (after Step 5) |
+| `0x05` | `PAIR_CONSENT` | Both directions (once each) | `QR_FIRST_PAIR` | Step 8 (after local `PENDING` commit) |
+| `0x06` | `PAIR_ABORT` | Both directions (terminal) | Either | Any state (terminates session) |
+| `0x11` | `RECONNECT_INIT` | `INITIATOR → RESPONDER` | `RECONNECT` | Phase 1 (first message) |
+| `0x12` | `RECONNECT_RESPONDER_PROOF` | `RESPONDER → INITIATOR` | `RECONNECT` | Phase 1 (after `0x11`) |
+| `0x13` | `RECONNECT_INITIATOR_PROOF` | `INITIATOR → RESPONDER` | `RECONNECT` | Phase 1 (after `0x12`) |
+| `0x14` | `RECONCILE_TRUST_STATE` | Both directions (once each) | `RECONNECT` | Phase 2 (mandatory after `0x13`) |
+| `0x15` | `RECONCILE_ACTIVE_ACK` | Both directions (once each) | `RECONNECT` | Phase 3 (mandatory after both `0x14` when neither side cancelled/expired/revoked) |
+| `0x16` | `RECONCILE_CANCEL_PAIRING` | Both directions (terminal) | `RECONNECT` | Phase 2/3 (after `0x13`, authenticated post-consent cancel) |
 
 **`PAIR_ABORT` Reason Codes (`uint16_be`):**
 `0x0001` `USER_CANCELLED`, `0x0002` `TIMEOUT`, `0x0003` `PROTOCOL_ERROR`, `0x0004` `AUTH_FAILED`, `0x0005` `INVITATION_INVALID_OR_EXPIRED`, `0x0006` `ROLE_MISMATCH`, `0x0007` `TOKEN_UNAVAILABLE`, `0x0008` `PEER_REVOKED`, `0x0009` `STATE_CONFLICT`, `0x000A` `STORAGE_ERROR`, `0x000B` `RATE_LIMITED`.
@@ -294,7 +296,7 @@ Both phones verify `isIncomingConnection` matches their role (`ISSUER` = `true`,
 - **Display requirement:** Both phones display **both** full 64-character lowercase hex SHA-256 fingerprints (`This Device` and `Other Device`) formatted as 16 four-character groups (`XXXX XXXX XXXX XXXX ...`, **full 256 bits — no truncation**), alongside a clear warning that peer display labels are unverified.
 - *Shortened fingerprint rule:* Revision 3 **does not permit a truncated fingerprint** as the sole confirmation value. Any future shortened visual fingerprint requires an explicit cryptographic derivation, collision-resistance calculation, and separate security review (`U-3`).
 - Trust **cannot** proceed if either user cannot confirm both fingerprints match or taps Cancel.
-- Once local user taps **Trust This Device**: see **Section 6** for the exact `PENDING` persistence and `PAIR_CONSENT` rules. **Activation boundary:** Even after both phones exchange valid `PAIR_CONSENT` on the initial connection, **zero capabilities are active yet** — the connection transitions to a fresh `RECONNECT` + bilateral `RECONCILE_STATE` handshake (Section 5 & Section 6.2) before any capability becomes usable.
+- Once local user taps **Trust This Device**: see **Section 6** for the exact `PENDING` persistence and `PAIR_CONSENT` rules. **Activation boundary:** Even after both phones exchange valid `PAIR_CONSENT` on the initial connection, **effective session capabilities remain empty (`{}`)** — the connection transitions to a fresh `RECONNECT` handshake executing mandatory `0x11 → 0x12 → 0x13 → 0x14 → 0x15` (Sections 5 & 6) before any capability becomes usable.
 
 **Message 8a — `PAIR_CONSENT` (`msg_type = 0x05`, both directions independently after local user tap):**
 1. `LP(consent_sig)` — strict DER ECDSA signature over:
@@ -366,77 +368,155 @@ initiator_reconnect_sig_input =
 1. `LP(initiator_reconnect_sig)` — strict DER ECDSA signature over `initiator_reconnect_sig_input`
 - *Responder checks:* Strictly verify `initiator_reconnect_sig` using the **locally stored** `initiator_spki_der`. Re-verify peer is not `REVOKED`.
 
-**Post-proof behavior:**
-- If **both** sides hold `ACTIVE` (and neither is reconciling `PENDING`): approved session capabilities (`ping_pong` only in prototype) may be enabled **only after** re-checking local `status == ACTIVE` and not `REVOKED` (and optionally exchanging `RECONCILE_STATE` if either side tracks uncommitted activation per Section 6).
-- If **either** side holds `PENDING`: zero capabilities until **Section 6** bilateral reconciliation succeeds.
+**Exact mandatory `RECONNECT` sequence (NO shortcut for `ACTIVE`/`ACTIVE`):**
+```text
+0x11 RECONNECT_INIT
+  -> 0x12 RECONNECT_RESPONDER_PROOF
+  -> 0x13 RECONNECT_INITIATOR_PROOF
+  -> 0x14 RECONCILE_TRUST_STATE (both directions, once each)
+  -> 0x15 RECONCILE_ACTIVE_ACK  (both directions, once each)  [OR terminal 0x16 / 0x06]
+```
+
+**Mandatory post-proof step (ALL trusted reconnects, including `ACTIVE`/`ACTIVE`):**
+- An `ACTIVE` row alone **MUST NOT** bypass bilateral confirmation.
+- **Every** trusted reconnect **must** complete Phase 2 (`0x14 RECONCILE_TRUST_STATE` in both directions) and Phase 3 (`0x15 RECONCILE_ACTIVE_ACK` in both directions) bound to the fresh `R` and matching `original_pairing_hash` (`T`) — see **Section 6.2** and **Section 6.6** — before **any** effective capability becomes usable for the current session.
+- If **either** side is `PENDING`, `PENDING_EXPIRED`, `cancellation-pending`, or `REVOKED`, Phase 3 (`0x15`) is NOT reached (except when a valid non-expired `PENDING` peer cleanly promotes to `ACTIVE` in Phase 2 first) and effective capabilities remain **`{}`**.
 
 ---
 
-## 6. `PENDING`, Consent & Bilateral Reconciliation
+## 6. `PENDING`, Consent, Bilateral Confirmation & Effective Capabilities
 
 **`PROPOSED — NOT YET SECURITY-APPROVED`** — *Do NOT assume two independent SQLite databases can commit atomically.*
 
 ### 6.1 Distinct State Separation
 
-| State | Location | Meaning | Capabilities |
+| State | Location | Meaning | Effective Session Capabilities |
 | --- | --- | --- | --- |
-| Local user consent (in-memory) | RAM | Local user tapped **Trust This Device** | **NONE** |
-| Peer consent received (in-memory) | RAM | Verified `PAIR_CONSENT` arrived for current `T` | **NONE** |
-| Persisted `PENDING` | SQLite (`trusted_peers.status = 'PENDING'`) | Local consent persisted with `pairing_hash = T` (before transmitting `PAIR_CONSENT`) | **NONE (`{}`)** |
-| Local `ACTIVE` | SQLite (`trusted_peers.status = 'ACTIVE'`) | Promoted after valid peer consent + fresh bilateral reconciliation | **`{}` until fresh session confirms peer `ACTIVE`!** |
-| Peer `ACTIVE` (fresh session proof) | Verified via fresh `RECONNECT` + `RECONCILE_STATE` | Peer proved possession of key + matching `T` + `ACTIVE` on **this** connection | Approved scope (`{"ping_pong":true}` only) |
-| `REVOKED` | SQLite tombstone (`trusted_peers.status = 'REVOKED'`) | Permanent local revocation of `spki_sha256` | **NONE (`{}`) — always wins** |
+| Local user consent | RAM | Local user tapped **Trust This Device** | **NONE (`{}`)** |
+| Peer consent received | RAM | Verified `PAIR_CONSENT` arrived for current `T` | **NONE (`{}`)** |
+| Persisted `PENDING` | SQLite (`status = 'PENDING'`) | Local consent persisted with `pairing_hash = T` (before transmitting `PAIR_CONSENT`) | **NONE (`{}`)** |
+| `PENDING_EXPIRED` | Derived locally (durable form blocked on `U-5`) | `PENDING` past TTL or clock rollback detected | **NONE (`{}`)** |
+| `cancellation-pending` | Logical state (durable form blocked on `U-5`) | Local user cancelled after sending `PAIR_CONSENT`; awaiting `0x16` delivery or explicit Revoke | **NONE (`{}`)** |
+| Local `ACTIVE` | SQLite (`status = 'ACTIVE'`) | Promoted after valid peer confirmation + non-expired check (retains `T`) | **NONE (`{}`) until Phase 2+3 succeed on THIS session** |
+| Bilateral `ACTIVE` (current session) | Verified in RAM via `0x14` + `0x15` bound to fresh `R` | Both peers proved key + matching `T` + `ACTIVE` + agreed caps **on this connection** | Intersection grant (max `{"ping_pong":true}`) |
+| `REVOKED` | SQLite tombstone (`status = 'REVOKED'`) | Permanent local revocation of `spki_sha256` | **NONE (`{}`) — always wins** |
 
-> **Schema note (no migration performed in Task 3.3G):** Current `TrustedDeviceSchema` v1 supports `PENDING | ACTIVE | REVOKED` and enforces `pairing_hash` (32 B) + zero caps for `PENDING`/`REVOKED`. Persisting extra reconciliation metadata (e.g., `pending_expires_at`, `consent_transmitted`, or an explicit `PREPARED` state) will require a separately approved schema migration (`U-5`).
+> **Schema blocker (`U-5`, no migration performed in Task 3.3G.1):** Current `TrustedDeviceSchema` v1 supports `PENDING | ACTIVE | REVOKED`, `created_at_epoch_ms`, `pairing_hash` (32 B), and zero caps for `PENDING`/`REVOKED`. It has **no** `last_known_epoch_ms`, `pending_expires_at`, `consent_transmitted`, or `cancellation_pending` columns, and blocks deleting `ACTIVE` rows directly. Therefore, durable cross-reboot clock-rollback protection and durable post-consent cancellation tracking remain **explicit blockers (`U-5`)** pending an approved `TrustedDeviceSchema` v2 migration.
 
-### 6.2 Mandatory Ordering & Anti-Asymmetry Rules
+### 6.2 Mandatory Ordering & Exact Reconciliation Messages (No Duplicate `msg_type`)
 
-1. **Peer consent before local consent:** If `PAIR_CONSENT` arrives before the local user taps **Trust This Device**, hold it **in memory only** — do **not** insert `PENDING`, do **not** persist anything, and do **not** activate capabilities. If the user cancels or disconnects, discard it.
-2. **Persist `PENDING` BEFORE sending `PAIR_CONSENT`:** After local user taps **Trust This Device**, atomically insert `PENDING` (storing `pairing_hash = T`, `capabilities_json = '{}'`, conflict-safe — never `INSERT OR REPLACE`) **first**. Only after the SQLite transaction commits successfully may the device transmit signed `PAIR_CONSENT`.
-3. **Consent alone never activates capabilities:** Receiving a valid `PAIR_CONSENT` alone **never** promotes directly to usable capabilities.
-4. **No activation from old `READY` / cached messages:** Any cached message or message from a previous connection is rejected.
-5. **Fresh authenticated reconciliation message (`RECONCILE_STATE`, `msg_type = 0x14`):** Sent **only** inside a freshly verified `RECONNECT` session (bound to fresh `R`), binding original `pairing_hash` (`T`), both identities, fresh nonces, roles, and local trust state:
+1. **Peer consent before local consent:** If `0x05 PAIR_CONSENT` arrives before the local user taps **Trust This Device**, hold it **in memory only** — do **not** insert `PENDING`, persist anything, or activate capabilities. Discard on cancel/disconnect.
+2. **Persist `PENDING` BEFORE sending `0x05 PAIR_CONSENT`:** After local user taps **Trust This Device**, commit `PENDING` (`pairing_hash = T`, `capabilities_json = '{}'`, conflict-safe — never `INSERT OR REPLACE`) **first**. Only after commit succeeds may the device transmit signed `0x05 PAIR_CONSENT`.
+3. **Consent alone never activates capabilities:** Receiving `0x05 PAIR_CONSENT` alone **never** grants effective capabilities.
+4. **No activation from old `READY` / cached messages:** Every message is bound to the current fresh `R` and accepted at most once per peer per session.
+
+**Phase 2 — Initial Trust-State Exchange: `RECONCILE_TRUST_STATE` (`msg_type = 0x14`, both directions, once each, mandatory after `0x13`):**
+1. `LP(original_pairing_hash)` — exact 32 bytes (`T`)
+2. `LP(local_trust_state)` — ASCII: `"PENDING"` | `"PENDING_EXPIRED"` | `"ACTIVE"` | `"REVOKED"`
+3. `LP(reconcile_state_sig)` — strict DER ECDSA over:
    ```text
-   Fields:
-     1. LP(original_pairing_hash)   // exact 32-byte T stored from first-time pairing
-     2. LP(local_trust_state)       // ASCII: "PENDING" | "ACTIVE" | "REVOKED"
-     3. LP(reconcile_sig)           // strict DER ECDSA over:
-        LP("PROJECTLINK-RECONCILE-V1-STATE")
-        || LP("ROLE:<INITIATOR|RESPONDER>")
-        || LP(R)
-        || LP(original_pairing_hash)
-        || LP(local_trust_state)
+   LP("PROJECTLINK-RECONCILE-V1-STATE")
+   || LP("ROLE:<INITIATOR|RESPONDER>")
+   || LP(R)
+   || LP(original_pairing_hash)
+   || LP(local_trust_state)
    ```
-   *(If `local_trust_state == "REVOKED"`, the sender immediately aborts and keeps its tombstone; `REVOKED` always wins.)*
-6. **Asymmetric DB resolution:**
-   - **Both `PENDING` (matching `T`):** Neither activates solely from old messages. Both verify the other's fresh `RECONCILE_STATE(T, "PENDING")` bound to `R`, promote local `PENDING → ACTIVE` (retaining `pairing_hash = T`, DB cap max `{"ping_pong":true}`), and exchange fresh signed `RECONCILE_STATE(T, "ACTIVE")` bound to `R`. Session capabilities become usable **only** after verifying the peer's fresh `RECONCILE_STATE(T, "ACTIVE")`. If a crash occurs between the local DB commit and sending `RECONCILE_STATE(T, "ACTIVE")`, the next fresh `RECONNECT` enters the `A is ACTIVE, B is PENDING` branch below cleanly.
-   - **A is `ACTIVE`, B is `PENDING` (matching `T`):** On fresh `RECONNECT`, A sends fresh `RECONCILE_STATE(T, "ACTIVE")`, B sends fresh `RECONCILE_STATE(T, "PENDING")`. B verifies A's fresh signed `ACTIVE` bound to `R` and matching `T`, promotes B's `PENDING → ACTIVE`, and sends fresh `RECONCILE_STATE(T, "ACTIVE")`. A verifies B's fresh `ACTIVE`. **Only now** are session capabilities enabled on both sides.
-   - **Lost reverse message again:** Whichever side did not receive the peer's fresh `ACTIVE` keeps capabilities disabled for that session and retries reconciliation on the next fresh `RECONNECT` (never falsely assuming the peer activated!).
-   - **`original_pairing_hash` mismatch:** Reject immediately with `PAIR_ABORT(0x0009)` — **never** silently replace `pairing_hash` or promote.
-7. **`REVOKED` always wins:** Any local `REVOKED` tombstone immediately blocks `PAIR_CONSENT`, `RECONNECT`, and `RECONCILE_STATE`. A stale `PENDING`, `CONSENT`, or `ACTIVE` message can never resurrect a revoked identity.
+
+*(Pre-check before constructing `0x14`: if local status is `PENDING`, run the expiry & clock-rollback check in Section 6.5 first so expired records report `"PENDING_EXPIRED"`, never `"PENDING"`. If local status is `cancellation-pending`, do **not** send `0x14("ACTIVE")` — send `0x16 RECONCILE_CANCEL_PAIRING` instead! If local status is `REVOKED`, send `0x06 PAIR_ABORT(0x0008)` / `0x14(..., "REVOKED")` and terminate immediately.)*
+
+**Phase 2 Transition Matrix (ALL combinations, matching `original_pairing_hash == T` required):**
+
+| Local State | Verified Peer `0x14` State | Precondition Check | Local DB Transition | Next Protocol Message | Effective Session Caps |
+| --- | --- | --- | --- | --- | --- |
+| `ACTIVE` | `ACTIVE` | Both not `REVOKED`, `T` matches | None (remains `ACTIVE`) | Send `0x15 RECONCILE_ACTIVE_ACK` | `{}` until peer `0x15` verified |
+| `ACTIVE` | `PENDING` | `T` matches; peer claims non-expired | None (remains `ACTIVE`) | Wait for peer promotion & `0x15`, send `0x15` only if peer valid (if peer fails/expires → no caps) | `{}` until peer `0x15` verified |
+| `PENDING` | `ACTIVE` | **Local `PENDING` NOT expired & no clock rollback**; `T` matches | Promote local `PENDING → ACTIVE` (retain `T`, DB cap max `{"ping_pong":true}`) | Send `0x15 RECONCILE_ACTIVE_ACK` | `{}` until peer `0x15` verified |
+| `PENDING` | `PENDING` | **Local `PENDING` NOT expired & no clock rollback**; `T` matches | Promote local `PENDING → ACTIVE` (retain `T`, DB cap max `{"ping_pong":true}`) | Send `0x15 RECONCILE_ACTIVE_ACK` | `{}` until peer `0x15` verified |
+| `PENDING` | `PENDING_EXPIRED` | `T` matches | **Do NOT promote** (remains `PENDING`, 0 caps) | Send `0x06 PAIR_ABORT(0x0005)` | `{}` |
+| `PENDING_EXPIRED` | Any | Local expired or clock rollback | **Do NOT promote** (0 caps; never delete silently) | Already sent `PENDING_EXPIRED`; send `0x06 PAIR_ABORT(0x0005)` | `{}` |
+| `ACTIVE` | `PENDING_EXPIRED` | `T` matches | Keep local DB row unchanged (do NOT silently erase `ACTIVE`) | Send `0x06 PAIR_ABORT(0x0005)`; prompt user to re-pair or revoke | `{}` |
+| Any | `REVOKED` | Peer tombstone signaled | **Do NOT promote or reactivate**; preserve local tombstone if any | Send `0x06 PAIR_ABORT(0x0008)` & terminate; warn user | `{}` |
+| `REVOKED` | Any | Local tombstone always wins | Unchanged (`REVOKED`, 0 caps) | Send `0x06 PAIR_ABORT(0x0008)` & terminate | `{}` |
+| Any | Any with `T_peer != T_local` | Mismatch | Unchanged (never overwrite `pairing_hash`) | Send `0x06 PAIR_ABORT(0x0009)` & terminate | `{}` |
+
+*(If a crash occurs right between local DB commit `PENDING → ACTIVE` and sending `0x15`, the next fresh `RECONNECT` cleanly enters `ACTIVE` / `PENDING` above. Note: in `ACTIVE` / `PENDING`, the `ACTIVE` device sends its own `0x15` only after verifying `0x14` + `T` match, and enables effective capabilities **strictly** after receiving and verifying the peer's fresh `0x15`!)*
+
+**Phase 3 — Final Bilateral `ACTIVE` Acknowledgement: `RECONCILE_ACTIVE_ACK` (`msg_type = 0x15`, both directions, once each):**
+1. `LP(original_pairing_hash)` — exact 32 bytes (`T`)
+2. `LP(confirmed_capabilities_json)` — canonical ASCII (`'{"ping_pong":true}'` or `'{}'`)
+3. `LP(active_ack_sig)` — strict DER ECDSA over:
+   ```text
+   LP("PROJECTLINK-RECONCILE-V1-ACK")
+   || LP("ROLE:<INITIATOR|RESPONDER>")
+   || LP(R)
+   || LP(original_pairing_hash)
+   || LP(confirmed_capabilities_json)
+   ```
+
+**Phase 3 Precondition & Result:**
+- Sender emits `0x15` **only** when local status is `ACTIVE` (not `REVOKED`, not `PENDING`, not `PENDING_EXPIRED`, not `cancellation-pending`) and `0x14` matched `T`.
+- Receiver verifies `0x15` strictly against stored peer key, fresh `R`, matching `T`, and canonical `confirmed_capabilities_json`.
+- **Only after** both sides have sent **and** verified `0x15` on **this** session do effective session capabilities become enabled (Section 6.6).
 
 ### 6.3 Interruption Recovery Table (Every Stage)
 
 | Drop / Crash Point | Phone A State | Phone B State | Safe Recovery Behavior |
 | --- | --- | --- | --- |
-| Before `PAIR_CONSENT` sent (Steps 0–7) | Nothing persisted | Nothing persisted | Safe; start fresh QR pairing. |
-| After A persisted `PENDING`, before A transmitted `PAIR_CONSENT` | `PENDING` (0 caps) | Nothing persisted | Safe to delete A's `PENDING` row explicitly (consent never left A). |
-| After A sent `PAIR_CONSENT`, before B received/persisted | `PENDING` (0 caps) | Nothing persisted | **Do NOT silently delete A's `PENDING` without explicit user action.** Peer B never consented; retry fresh QR pairing **or** let A cancel/expire `PENDING` (Section 6.5). |
-| Both persisted `PENDING` and exchanged `PAIR_CONSENT`, drop before `RECONCILE` | `PENDING` (0 caps) | `PENDING` (0 caps) | Fresh `RECONNECT` + bilateral `RECONCILE_STATE(T, ...)` resolves safely. |
-| A promoted `ACTIVE`, B still `PENDING` (reverse `ACTIVE` lost) | `ACTIVE` (caps disabled until fresh bilateral proof) | `PENDING` (0 caps) | Fresh `RECONNECT` + `RECONCILE_STATE` converges B to `ACTIVE` and enables caps bilaterally. |
-| One side revoked while the other is offline | `REVOKED` tombstone | Still `ACTIVE` locally | Next contact fails closed at `REVOKED` side; see Section 7. |
+| Before `0x05 PAIR_CONSENT` sent (Steps 0–7) | Nothing persisted | Nothing persisted | Safe; start fresh QR pairing. |
+| After A persisted `PENDING`, before A transmitted `0x05` | `PENDING` (0 caps) | Nothing persisted | Safe to remove A's `PENDING` explicitly (consent never left A). |
+| After A sent `0x05`, before B received/persisted | `PENDING` (0 caps) | Nothing persisted | Do NOT silently delete A's `PENDING`; retry fresh QR pairing or cancel/expire safely (Sections 6.4–6.5). |
+| Both persisted `PENDING` & exchanged `0x05`, drop before `0x14` | `PENDING` (0 caps) | `PENDING` (0 caps) | Fresh `RECONNECT` + `0x14` + `0x15` resolves safely if neither expired. |
+| A promoted `ACTIVE`, B still `PENDING` (drop before B's `0x15`) | `ACTIVE` (effective caps `{}`) | `PENDING` (0 caps) | Fresh `RECONNECT` + `0x14` + `0x15` converges B (if non-expired) and enables caps bilaterally. |
+| Both `ACTIVE`, drop during `0x14` or `0x15` | `ACTIVE` (effective caps `{}`) | `ACTIVE` (effective caps `{}`) | Effective caps stay `{}` until a fresh `RECONNECT` completes `0x14` + `0x15`. |
+| One side revoked while peer is offline | `REVOKED` tombstone | Locally `ACTIVE` (effective caps `{}` when offline) | Next contact fails closed at `REVOKED` side (`0x06(0x0008)`). |
 
-### 6.4 Cancellation Before vs. After Consent Transmission
+### 6.4 Cancellation Before & After `PAIR_CONSENT` Transmission
 
-- **Cancellation before `PAIR_CONSENT` transmission:** Nothing has left the device. Best-effort zero `qr_secret`, send `PAIR_ABORT(0x0001)`, remove any local uncommitted state.
-- **Cancellation after `PAIR_CONSENT` transmission:** **Do NOT silently delete the `PENDING` row.** The peer may already have received consent and persisted `PENDING` or `ACTIVE`. Therefore:
-  - If the user cancels after consent was transmitted, either **(a)** keep the peer blocked at `PENDING` (zero capabilities) and mark local state for explicit user **Revoke** (creating a tombstone so the peer cannot later finish reconciliation with the old pairing!), or **(b)** complete a fresh `RECONNECT` where the canceling side explicitly sends a signed `PAIR_ABORT(0x0001)` bound to `R`. Exact post-consent cancel UX is tracked in `U-5`.
+- **Before `0x05 PAIR_CONSENT` transmission:** Nothing left the device. Best-effort zero `qr_secret`, send `0x06 PAIR_ABORT(0x0001)`, leave no persisted row.
+- **After `0x05 PAIR_CONSENT` transmission (authenticated `0x16 RECONCILE_CANCEL_PAIRING`):**
+  - **Sender-side state:** Do **NOT** silently delete local `PENDING`. Mark logical state as **`cancellation-pending`** (zero effective capabilities; refuse to send `0x15` for `T`). **Does NOT automatically write `REVOKED`** — permanent `REVOKED` occurs **only** if the user explicitly selects **Revoke**. (Durable persistence of `cancellation-pending` requires approved schema v2 — blocker **`U-5`**.)
+  - **Exact cancellation message (`msg_type = 0x16`, terminal inside a fresh `RECONNECT` session after `0x13`):**
+    1. `LP(original_pairing_hash)` — exact 32 bytes (`T`)
+    2. `LP(cancel_sig)` — strict DER ECDSA over:
+       ```text
+       LP("PROJECTLINK-RECONCILE-V1-CANCEL")
+       || LP("ROLE:<INITIATOR|RESPONDER>")
+       || LP(R)
+       || LP(original_pairing_hash)
+       ```
+  - **Receiver-side transition (after verifying `cancel_sig`, fresh `R`, and matching `T`):**
+    - If receiver is **`PENDING`**: delete **only** that matching `PENDING` row (never touch `REVOKED` tombstones), set effective caps to **`{}`**, and terminate cleanly.
+    - If receiver is **`ACTIVE`** (due to an earlier asymmetric commit): keep effective caps at **`{}`** and terminate cleanly. **Do NOT silently turn into `REVOKED`**; prompt the user to explicitly confirm removal or Revoke (**note blocker `U-5`:** current `TrustedDeviceSchema` v1 blocks removing an `ACTIVE` row without writing a `REVOKED` tombstone!).
+    - If receiver is **`REVOKED`**: keep tombstone unchanged; terminate cleanly.
+  - **If `0x16` is lost:** Sender remains `cancellation-pending` (zero caps, refuses `0x15`), so receiver can **never** complete bilateral `0x15` confirmation. Sender retries `0x16` on the next fresh `RECONNECT`.
+  - **Stale consent protection:** Old `0x05 PAIR_CONSENT` can never reactivate a cancelled relationship because activation requires fresh `0x14` + `0x15` bound to a new `R`.
+  - **New QR pairing allowed afterward?** **Yes** — because ordinary cancellation does **not** create a `REVOKED` tombstone, both devices may start a brand-new QR pairing (new `invitation_id`, `qr_secret`, `endpoint_tag`, and `T`).
 
-### 6.5 `PENDING` Expiry Policy
+### 6.5 `PENDING` Expiration Enforcement & Clock-Rollback Policy
 
-- Provisional **`PENDING` TTL: 24 hours** from `PENDING` creation (exact duration tracked in `U-5`).
-- After expiry: a `PENDING` record **cannot** be promoted by a late `PAIR_CONSENT`, expired QR invitation, or stale `RECONCILE_STATE`. It remains at **zero capabilities**.
-- The user may either explicitly **Remove expired `PENDING`** (which is safe only when the user accepts starting a brand-new QR pairing if the peer still held `PENDING`/`ACTIVE` — warning shown!) or **Revoke** it to install a tombstone.
+- **Provisional TTL:** **24 hours (`86,400,000 ms`)** from `created_at_epoch_ms` (exact value tracked in `U-5`).
+- **Pre-promotion enforcement:** Section 6.2 Phase 2 **requires** checking expiry **before** any `PENDING → ACTIVE` transition.
+- **How expiry is determined:**
+  - Expired if `now_epoch_ms >= created_at_epoch_ms + PENDING_TTL_MS`.
+  - Within the same device boot/process, also track a `SystemClock.elapsedRealtime()` monotonic deadline so runtime wall-clock edits cannot extend an active pairing/reconciliation window.
+- **Clock rollback handling (`now_epoch_ms < created_at_epoch_ms` or `now_epoch_ms < last_known_epoch_ms`):**
+  - Fail closed: classify the `PENDING` row as **`PENDING_EXPIRED`** rather than extending its lifetime. Never delete it silently and never overwrite any `REVOKED` tombstone.
+- **How peer learns of expiry:** Local device sends `0x14 RECONCILE_TRUST_STATE(T, "PENDING_EXPIRED")` bound to fresh `R`; peer aborts with `0x06(0x0005)` and keeps effective capabilities at **`{}`**.
+- **Why late consent / old messages cannot resurrect expired trust:** Late `0x05` cannot skip Phase 2 expiry checks, and old `0x14`/`0x15` frames fail fresh `R` verification.
+- **Durable guarantee blocker (`U-5`):** Because `TrustedDeviceSchema` v1 lacks `last_known_epoch_ms` and `pending_expires_at`, **durable cross-reboot rollback detection cannot be guaranteed on schema v1 alone** and remains explicitly blocked on `U-5`.
+
+### 6.6 Effective Session Capabilities (Separated from Stored State)
+
+| Layer | Where Held | What It Means |
+| --- | --- | --- |
+| **Stored capability grant** | SQLite `trusted_peers.capabilities_json` | Maximum persisted grant (`'{}'` for `PENDING`/`REVOKED`; max `'{"ping_pong":true}'` for `ACTIVE` today). |
+| **Local trust status** | SQLite `trusted_peers.status` (+ derived logical states) | `PENDING`, `ACTIVE`, or `REVOKED` (plus logical `PENDING_EXPIRED` / `cancellation-pending` pending `U-5`). |
+| **Effective session capabilities** | **In-memory only for active connection (initialized to `{}` on every connect)** | Permissions actually usable right now on this connection. |
+
+- **A database row marked `ACTIVE` MUST NEVER automatically imply the current session may perform operations.**
+- **Enable rule (ALL required on the current connection):** valid mandatory `raw_auth_token` + fresh `0x11`–`0x13` authenticated + local `status == ACTIVE` (not `REVOKED`, `PENDING`, `PENDING_EXPIRED`, or `cancellation-pending`) + matching `original_pairing_hash` + both peers sent and verified fresh `0x14 RECONCILE_TRUST_STATE("ACTIVE")` and `0x15 RECONCILE_ACTIVE_ACK` on **this** session.
+  - Formula: `effective_caps = local_stored_grant ∩ peer_confirmed_caps ∩ app_allowed_scope`.
+- **Disable rule (ANY immediately resets effective capabilities to `{}`):** disconnect, timeout, local revocation, `0x06 PAIR_ABORT`, `0x16 RECONCILE_CANCEL_PAIRING`, expired `PENDING`, or any verification/state error.
 
 ---
 
@@ -521,13 +601,13 @@ Proposed baseline: **3 failed attempts → 60-second initial cooldown → expone
 | 10 | Concurrent pairing attempts (2 scanners) | Second scanner rejected while first is `IN_USE` | JVM |
 | 11 | Device restart simulated after every stage | Matches Section 6.3 recovery table; zero premature activation | JVM + Emulator |
 | 12 | Consent arriving in both orders (peer first / local first) | Peer-first held in RAM only; local persists `PENDING` before sending | JVM |
-| 13 | Asymmetric `PENDING` / `ACTIVE` states | Converges only via fresh `RECONNECT` + bilateral `RECONCILE_STATE(T, ACTIVE)` | JVM + Emulator |
-| 14 | Old `RECONCILE_STATE` / `READY` replay | Rejected because `R` binds fresh nonces & `raw_auth_token` | JVM |
+| 13 | Asymmetric `PENDING` / `ACTIVE` states | Converges only via fresh `RECONNECT` + `0x14` + bilateral `0x15 RECONCILE_ACTIVE_ACK` | JVM + Emulator |
+| 14 | Old `0x14` / `0x15` / `READY` replay | Rejected because `R` binds fresh nonces & `raw_auth_token`; duplicate `msg_type` aborts | JVM |
 | 15 | Revocation during pairing or reconnect | `REVOKED` wins unconditionally; tombstone preserved | JVM + Emulator |
 | 16 | Stale `ACTIVE` record vs. revoked peer | Fails closed; revoked side refuses capabilities | JVM + Emulator |
 | 17 | SQLite conflict / duplicate insert attempts | Conflict-safe; zero `INSERT OR REPLACE`; no `ACTIVE`/`REVOKED` overwrite | Emulator (partially done in 3.3B-D) |
-| 18 | Cancellation before vs. after `PAIR_CONSENT` sent | Before: nothing persisted; After: `PENDING` retained safely until resolved/revoked | JVM |
-| 19 | Expired `PENDING` state (>24 h) | Cannot promote via late consent or stale reconcile; zero capabilities | JVM + Emulator |
+| 18 | Cancellation before vs. after `0x05 PAIR_CONSENT` sent | Before: nothing persisted; After: `cancellation-pending`, `0x16` sent on reconnect (never auto-`REVOKED`); lost `0x16` keeps caps `{}` | JVM |
+| 19 | Expired `PENDING` state (>24 h or clock rollback) | Reports `PENDING_EXPIRED` in `0x14`; cannot promote via late consent or stale reconcile; zero caps | JVM + Emulator |
 | 20 | Oversized (>2,048 B), truncated, trailing-byte, and random fuzz inputs | Rejected cleanly with zero crashes or partial state changes | JVM |
 | 21 | Retry backoff (3 fails → 60s → 120s → ... → 900s cap) | No permanent lockout; fresh QR resets invitation counter | JVM |
 | 22 | `RECONNECT` with unknown peer / wrong nonce / stale sig | Rejected; existing `ACTIVE` rows untouched | JVM |
@@ -537,7 +617,7 @@ Proposed baseline: **3 failed attempts → 60-second initial cooldown → expone
 | # | Scenario | Expected Result |
 | ---: | --- | --- |
 | P1 | Same-connection `getRawAuthenticationToken()` equality | `SHA-256(token)` identical on both phones |
-| P2 | Independent-connection `raw_auth_token` distinctness | ≥10 fresh connections produce distinct tokens |
+| P2 | Preliminary independent-connection `raw_auth_token` test | ≥10 fresh connections observed (**smoke test only — not a proof of uniqueness/entropy**) |
 | P3 | Three-device relay attack (`A ↔ M ↔ B`) | `A↔M` and `M↔B` tokens differ; relayed pairing fails closed |
 | P4 | Cross-OS / cross-Play-Services matrix (API 26–35) | Verify token behavior, min length, and fail-closed errors |
 | P5 | Both full 64-hex fingerprint confirmation screens | Unmistakable side-by-side comparison readable on small phones |
@@ -550,11 +630,11 @@ Proposed baseline: **3 failed attempts → 60-second initial cooldown → expone
 
 ## 11. Unresolved Decisions (Must Be Resolved Before Implementation)
 
-- **`U-1` (Blocker):** `getRawAuthenticationToken()` **minimum acceptable byte length** and cross-version contract verification (Section 2). If unreliable across supported devices, define and approve an alternative channel-binding mechanism — **no silent empty fallback**.
+- **`U-1` (Blocker):** `getRawAuthenticationToken()` documented contract (currently describes headless authentication without establishing min length or entropy) and cross-version reliability (Section 2). **No implementation may invent a token length**; if a reliable documented guarantee cannot be established, an **alternative approved channel-binding mechanism is mandatory** (no silent empty fallback).
 - **`U-2`:** Confirm direct `HMAC-SHA-256(qr_secret, qr_tag_input)` vs. `HKDF-SHA-256`-derived subkey (Section 4.3).
-- **`U-3`:** Confirm **full 64-hex SHA-256 fingerprint display** UX (or formally derive/review any shortened display check value; Section 4.4 Step 8).
+- **`U-3`:** Confirm **full 64-hex SHA-256 fingerprint display** UX (no truncated fallback permitted without formal derivation/review; Section 4.4 Step 8).
 - **`U-4`:** Confirm **low-S ECDSA signature policy** (strict DER only vs. requiring low-S normalization given Android Keystore behavior; Section 3.4).
-- **`U-5`:** Approve exact `PENDING` TTL (provisional 24 h), post-consent cancel UX, and whether `TrustedDeviceSchema` v2 adds explicit `pending_expires_at` / `consent_transmitted` / `PREPARED` columns (Section 6).
+- **`U-5` (Blocker):** Approve exact `PENDING` TTL (provisional 24 h), post-consent cancel UX (`0x16` vs. explicit Revoke), and **`TrustedDeviceSchema` v2 migration** for durable `last_known_epoch_ms` (cross-reboot clock rollback), `pending_expires_at`, `consent_transmitted`, and `cancellation_pending` / removing `ACTIVE` on cancel (Section 6).
 - **`U-6`:** Ratify retry/cooldown numbers (3 fails, 60s → 15 min cap) and revoked-peer temporary-session policy (Section 9.1).
 - **`U-7`:** Ratify **device identity key authentication policy** (`setUserAuthenticationRequired(false)` for routine identity/reconnect + separate auth/keys for high-risk capabilities; Section 8).
 - **`U-8`:** Select offline QR scanning library (`CameraX + zxing-core` vs. alternative) and `CAMERA` permission timing (Section 9.2).
@@ -571,4 +651,5 @@ Proposed baseline: **3 failed attempts → 60-second initial cooldown → expone
 | Revision 2 (Task 3.3B) | 2026-12-28 | Antigravity | Incorporated Claude's second-review findings (`uint16_be` version, 82 B + 16 B = 98 B payload, `endpoint_tag`, reconciliation outline, no `INSERT OR REPLACE`, backup rules); flagged sequencing unresolved. |
 | Revision 2 note (Task 3.3C) | 2026-12-28 | Antigravity | Recorded Task 3.3C local identity bootstrap & founder v1 two-phone test (`7442`, bidirectional `PING`/`PONG`). |
 | Revision 2 notes (Tasks 3.3E–3.3E.3) | 2026-12-28 | Antigravity | Recorded session-hardening, `LINKPROTO` v2 (`sessionId` correlation), and separated automated CI from pending offline/v2 physical tests. |
-| **Revision 3 (Task 3.3G)** | **2026-12-29** | **Antigravity** | **Incorporated Claude Account 1's first adversarial review & ChatGPT's independent assessment:** removed optional empty `raw_auth_token` fallback (mandatory fail-closed + 5-point physical test plan + min len `U-1`); formalized full `LKPR` binary framing (11-byte header, max 2,048 B, exact ordered fields, strict rejection rules, Kotlin/.NET parity); specified complete two-stage QR pairing (`E`, `T`, `qr_tag`, staged identity disclosure); clarified bearer QR model & best-effort memory zeroing; required full 64-hex fingerprint confirmation; added complete independent `RECONNECT` protocol (`R`); expanded `PENDING`/consent/bilateral `RECONCILE_STATE` design with interruption recovery table, pre/post-consent cancellation, and `PENDING` expiry; documented `setUserAuthenticationRequired(false)` identity-key auth policy; refined retry/cooldown DoS scoping & QR library assessment; added 22 automated + 9 physical-phone test matrix; tracked `U-1`–`U-9`. **Overall status remains `PROPOSED — NOT YET SECURITY-APPROVED`.** |
+| **Revision 3 (Task 3.3G)** | **2026-12-29** | **Antigravity** | **Incorporated Claude Account 1's first adversarial review & ChatGPT's independent assessment:** removed optional empty `raw_auth_token` fallback (mandatory fail-closed + 5-point physical test plan + min len `U-1`); formalized full `LKPR` binary framing (11-byte header, max 2,048 B, exact ordered fields, strict rejection rules, Kotlin/.NET parity); specified complete two-stage QR pairing (`E`, `T`, `qr_tag`, staged identity disclosure); clarified bearer QR model & best-effort memory zeroing; required full 64-hex fingerprint confirmation; added complete independent `RECONNECT` protocol (`R`); expanded `PENDING`/consent/bilateral reconciliation design; documented `setUserAuthenticationRequired(false)` identity-key auth policy; refined retry/cooldown DoS scoping & QR library assessment; added 22 automated + 9 physical-phone test matrix; tracked `U-1`–`U-9`. |
+| **Revision 3.1 (Task 3.3G.1)** | **2026-12-29** | **Antigravity** | **Resolved ChatGPT's 6 consistency findings:** (1) split `RECONCILE_STATE` into non-repeating `0x14 RECONCILE_TRUST_STATE` + `0x15 RECONCILE_ACTIVE_ACK` + `0x16 RECONCILE_CANCEL_PAIRING`; (2) removed optional shortcut so **every** trusted reconnect verifies bilateral `0x14`+`0x15`; (3) added explicit pre-promotion `PENDING` expiry & clock-rollback (`PENDING_EXPIRED`) rules with durable schema blocker `U-5`; (4) specified authenticated `0x16` post-consent cancellation without auto-creating `REVOKED`; (5) tightened `getRawAuthenticationToken()` docs honesty (headless-auth description, no proven min length/entropy, 10 connections = smoke test only, blocker `U-1`); (6) separated stored capability grant, local trust status, and effective current-session capabilities (Section 6.6). **Overall status remains `PROPOSED — NOT YET SECURITY-APPROVED`.** |
