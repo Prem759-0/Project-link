@@ -836,11 +836,11 @@ class PrototypeViewModel(
                                         ) {
                                             return@update state
                                         }
-                                        val message = error.message ?: "Failed to reply with PONG."
-                                        activeSessionErrorMessage = message
+                                        val errMsg = error.message ?: "Failed to reply with PONG."
+                                        activeSessionErrorMessage = errMsg
                                         appendLog(
                                             state.copy(
-                                                errorMessage = message,
+                                                errorMessage = errMsg,
                                             ),
                                             "Failed to send PONG #${message.sequence}.",
                                             isError = true,
