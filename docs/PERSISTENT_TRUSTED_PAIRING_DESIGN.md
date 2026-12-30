@@ -1,11 +1,11 @@
-# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.3.5, Revision 3.3.5)
+# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.3.6, Revision 3.3.6)
 
 **Status:** **PROPOSED — NOT YET SECURITY-APPROVED. PAIRING, RECONNECT, TLS, STORAGE-WRITE, JOURNAL & CAPABILITY PROTOCOLS NOT IMPLEMENTED.**
-**Revision:** Revision 3.3.5 (addresses ChatGPT independent review findings `CA-15`–`CA-17` and `CA-12` buffer-preservation clarification on Revision 3.3.4; preserves `CA-01`–`CA-14`, `CHT-01`–`CHT-13`, and `F-01`–`F-13`)
+**Revision:** Revision 3.3.6 (addresses ChatGPT independent review findings `CA-18`–`CA-20` on Revision 3.3.5; preserves `CA-01`–`CA-17`, `CHT-01`–`CHT-13`, and `F-01`–`F-13`)
 **Author:** Antigravity (architecture documentation & foundation owner)
 **Security Reviewers (next gate):** Claude Account 1 & ChatGPT (independent re-review required before any implementation)
-**Prior External Review:** Claude Account 1 approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` v1 schema/foundations & backup exclusions). Third review verdict on Revision 3.2: **B — Approve with Changes**. Reviews produced `CA-01`–`CA-10` (Rev 3.3.3), `CA-11`–`CA-14` (Rev 3.3.4), and `CA-15`–`CA-17` (Rev 3.3.5). **NO pairing, QR, reconnect, TLS, Forget, journal, migration, or capability-enforcement protocol is approved.**
-**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `885048b67eb2706bb590c5aee1dd07d2ea553c84` (22 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
+**Prior External Review:** Claude Account 1 approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` v1 schema/foundations & backup exclusions). Third review verdict on Revision 3.2: **B — Approve with Changes**. Reviews produced `CA-01`–`CA-10` (Rev 3.3.3), `CA-11`–`CA-14` (Rev 3.3.4), `CA-15`–`CA-17` (Rev 3.3.5), and `CA-18`–`CA-20` (Rev 3.3.6). **NO pairing, QR, reconnect, TLS, Forget, journal, migration, or capability-enforcement protocol is approved.**
+**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `cba8b71e12916157ba8a390e867e1ad67996c1c5` (23 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
 
 Related: [PAIRING.md](PAIRING.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), [MASTER_ARCHITECTURE.md](MASTER_ARCHITECTURE.md), [CONNECTIVITY_ENGINE.md](CONNECTIVITY_ENGINE.md), [API.md](API.md), [AI_DECISION_LOG.md](AI_DECISION_LOG.md), [STATUS.md](STATUS.md).
 
@@ -18,7 +18,7 @@ Related: [PAIRING.md](PAIRING.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECT
 
 ## 1. Existing Architecture & Verified Repository Facts
 
-Inspected directly on `feat/android-nearby-prototype` (`885048b67eb2706bb590c5aee1dd07d2ea553c84`):
+Inspected directly on `feat/android-nearby-prototype` (`cba8b71e12916157ba8a390e867e1ad67996c1c5`):
 
 | Capability | Verified Status | Evidence |
 | --- | --- | --- |
@@ -40,7 +40,15 @@ Inspected directly on `feat/android-nearby-prototype` (`885048b67eb2706bb590c5ae
 
 ## 2. Review Finding Resolution Matrices
 
-### 2.1 Revision 3.3.5 Review Corrections (`CA-15`–`CA-17` + `CA-12` Clarification, New)
+### 2.1 Revision 3.3.6 Review Corrections (`CA-18`–`CA-20`, New)
+
+| ID | Severity | Finding (Review of Rev 3.3.5) | Revision 3.3.6 Disposition | Section / Status |
+| --- | --- | --- | --- | --- |
+| **CA-18** | **Medium** | `BUFFER_OVERFLOW` check `newBuf.remaining() > 0` did not guarantee capacity for the next complete TLS plaintext record | Adopted **drain-first + `requiredAppSize + preservedBytes` capacity rule** (bounded by 32,768 B ceiling, 64-bit math, zero `unwrap()` while undrained plaintext remains or `remaining() < requiredAppSize`, max 1 reallocation per overflow, explicit 6-case table covering `position() == 0 / > 0`, decoder space / full, larger provider requirement, and ceiling exceeded). Never discards plaintext or retries indefinitely. | §3.4, §10.1 / **Design completed — needs prototype validation** |
+| **CA-19** | **Medium** | Generic `CANCEL_COMPLETED` UI said `"[device] was removed"` even when a different-hash `ACTIVE` row remained or row was already absent | Split into **6 distinct terminal outcomes** (`AttemptRowRemoved`, `TargetAlreadyAbsent`, `DifferentPairingHashExists`, `TargetIsRevoked`, `TargetIsLegacyPending`, `DatabaseError`) with exact UI text for each. Different-hash `ACTIVE` rows are never deleted/overwritten, never show `"removed"`, and require **explicit user acknowledgment** before Flow C reconnect is permitted. | §6.3–§6.5, §10.1 / **Design completed — needs review (`U-5` Hard Blocker)** |
+| **CA-20** | **Medium** | Queued TX 2 worker holding stale in-memory `op_type` (e.g., `FORGET_PEER`) could execute after TX 1 upgraded the peer's journal row to `REVOKE_PEER` | Compared Option A (strict serialization) vs. **Option B (Transaction-time journal revalidation inside TX 2's `BEGIN IMMEDIATE` — SELECTED)**. Worker re-reads current `pending_trust_ops` by `op_id`, rejects stale lower-precedence workers (`SupersededByHigherPriorityOp`, zero delete!), and deletes **only** `WHERE op_id = ?1 AND op_type = ?2` atomically with the validated target mutation. | §6.2–§6.3, §10.1 / **Design completed — needs review (`U-5` Hard Blocker)** |
+
+### 2.2 Revision 3.3.5 Review Corrections (`CA-15`–`CA-17` + `CA-12` Clarification, Preserved)
 
 | ID | Severity | Finding (Review of Rev 3.3.4) | Revision 3.3.5 Disposition | Section / Status |
 | --- | --- | --- | --- | --- |
@@ -49,7 +57,7 @@ Inspected directly on `feat/android-nearby-prototype` (`885048b67eb2706bb590c5ae
 | **CA-17** | **Medium** | Cancellation lifecycle conflated actor receipt with durable `pending_trust_ops` intent acceptance; separate transaction boundaries & per-peer dedup unspecified | Split into **4 explicit states** (`CANCEL_REQUESTED_UI` → `CANCEL_PENDING_PERSISTENCE` → `CANCEL_DURABLY_ACCEPTED` → `CANCEL_COMPLETED`) with honest UI copy at each stage. Specified **exact TX 1 (intent INSERT/upgrade) and atomic TX 2 (target-row op + journal delete)** for `CANCEL_PAIRING`, `FORGET_PEER`, and `REVOKE_PEER`, added **`UNIQUE (public_key_fingerprint)`** with precedence `REVOKE_PEER > FORGET_PEER > CANCEL_PAIRING`, missing/`REVOKED`/duplicate handling, and complete crash/restart matrix. | §6.2–§6.5, §10.1 / **Design completed — needs review & migration approval (`U-5` Hard Blocker)** |
 | **CA-12 (clarification)** | **Medium** | `BUFFER_OVERFLOW` grow-once did not explicitly state how already-produced plaintext in `appScratchBuf` is preserved | Explicitly mandated draining/copying `[0, appScratchBuf.position())` before replacing `appScratchBuf` (never discard buffered plaintext!) per Oracle `SSLEngine` guidance, keeping all existing ceilings & fail-closed checks. | §3.4, §10.1 / **Design completed — needs prototype validation** |
 
-### 2.2 Revision 3.3.4 Review Corrections (`CA-11`–`CA-14`, Preserved)
+### 2.3 Revision 3.3.4 Review Corrections (`CA-11`–`CA-14`, Preserved)
 
 | ID | Severity | Finding (Review of Rev 3.3.3) | Revision 3.3.4 / 3.3.5 Disposition | Section / Status |
 | --- | --- | --- | --- | --- |
@@ -58,7 +66,7 @@ Inspected directly on `feat/android-nearby-prototype` (`885048b67eb2706bb590c5ae
 | **CA-13** | **Medium** | In-memory fail-closed gate does not survive process death | Proposed Schema v2 `pending_trust_ops` journal; TX 1 / TX 2 & UI states tightened in Rev 3.3.5 (`CA-17`). | §6.2–§6.5 / **Needs review (`U-5` Hard Blocker)** |
 | **CA-14** | **Low/Medium** | Contradictory `"Zero application-level LKPR messages"` wording in §3.6 | Explicit auth-control (`0x01`–`0x07`, `0x11`–`0x14`) vs. prohibited pre-auth app-data separation. | §3.6, §4.5, §7.4 / **Needs review** |
 
-### 2.3 Earlier Audit Matrices (`CA-01`–`CA-10`, `CHT-01`–`CHT-13`, `F-01`–`F-13`, Preserved)
+### 2.4 Earlier Audit Matrices (`CA-01`–`CA-10`, `CHT-01`–`CHT-13`, `F-01`–`F-13`, Preserved)
 
 | Matrix | Summary of Preserved Dispositions | Open / Blocked Items |
 | --- | --- | --- |
@@ -119,9 +127,19 @@ Inspected directly on `feat/android-nearby-prototype` (`885048b67eb2706bb590c5ae
 - **Provider-limit fail-closed rule:** `applicationBufferSize <= 0 || > 32,768` or `packetBufferSize <= 0 || > 65,536` → abort immediately.
 - **Exact `SSLEngine.unwrap()` status handling:**
   - **`OK`:** Stream produced plaintext slice-by-slice from `appScratchBuf` into `lkprDecoderBuf`, decoding complete `LKPR` frames immediately (`magic`/`version`/`body_len <= 2,037` validated at byte 11 before waiting for full body).
-  - **`BUFFER_OVERFLOW` (with mandatory plaintext preservation, `CA-12`):**
-    1. Re-query `targetSize = max(session.applicationBufferSize, 16_384)`. If `targetSize > 32,768` or `targetSize <= appScratchBuf.capacity()` with `position() == 0` → **fail closed** (fatal TLS error, close connection).
-    2. **Preserve any already-produced plaintext in `[0, appScratchBuf.position())` BEFORE reallocating!** First try draining existing plaintext bytes into `lkprDecoderBuf` (if space allows) **and** compacting `appScratchBuf`. If bytes remain in `appScratchBuf` and a larger buffer is needed, allocate `newBuf = ByteBuffer.allocate(targetSize)`, execute **`appScratchBuf.flip(); newBuf.put(appScratchBuf);`**, and swap `appScratchBuf = newBuf` (verify `newBuf.remaining() > 0` before retrying `unwrap()`). **NEVER discard buffered plaintext by blindly replacing `appScratchBuf`!**
+  - **`BUFFER_OVERFLOW` — Drain-first & exact Oracle capacity rule (`CA-12`, `CA-18`, ceiling `32,768` B):**
+    - **Preferred path:** (1) Drain all already-produced plaintext from `appScratchBuf` into `lkprDecoderBuf`; (2) compact/clear `appScratchBuf` **only after** unconsumed bytes are preserved; (3) do **NOT** call `unwrap()` while undrained plaintext remains or `appScratchBuf.remaining() < requiredAppSize` (`requiredAppSize = max(session.applicationBufferSize, 16_384)`); (4) retry `unwrap()` **only once** `appScratchBuf.remaining() >= requiredAppSize`.
+    - **Reallocation formula when preserving plaintext is unavoidable (64-bit arithmetic, Oracle `applicationBufferSize + dst.position()` pattern):**
+      `targetCapacity = requiredAppSize.toLong() + preservedBytes.toLong()` *(subject to `targetCapacity <= 32_768L`)*.
+    - **No infinite retry:** Allow at most **1** reallocation per `BUFFER_OVERFLOW` event; a second consecutive `BUFFER_OVERFLOW` when `appScratchBuf.remaining() >= requiredAppSize` → **fail closed** (fatal TLS error, close connection).
+
+| `BUFFER_OVERFLOW` Case | Exact Required Behavior |
+| --- | --- |
+| **`position() == 0` (no bytes produced)** | Compute `target = max(session.applicationBufferSize, 16_384)`. If `target <= 32_768` and `target > capacity`, allocate `newBuf = ByteBuffer.allocate(target)` and swap; else fail closed. |
+| **`position() > 0`, decoder has space** | Drain `[0, position())` into `lkprDecoderBuf`, compact/clear `appScratchBuf`, confirm `remaining() >= requiredAppSize` (growing once up to `32_768` if needed), then retry `unwrap()`. |
+| **`position() > 0`, decoder is full** | **Pause `unwrap()` under backpressure** while state actor consumes decoded `LKPR` frames. Only if draining still leaves `position() > 0` AND `requiredAppSize + position() <= 32_768`, allocate `newBuf(requiredAppSize + position())`, copy via `appScratchBuf.flip(); newBuf.put(appScratchBuf);`, swap, and retry. **Never discard plaintext!** |
+| **Provider reports larger `applicationBufferSize`** | Re-query `requiredAppSize = max(session.applicationBufferSize, 16_384)` and re-apply `requiredAppSize + preservedBytes <= 32_768`. |
+| **Required capacity exceeds `32,768` B ceiling** | If `preservedBytes > 0`, keep input paused under backpressure until drained (`preservedBytes == 0`); then if `requiredAppSize > 32_768` still cannot fit → **fail closed** (abort session, close connection). |
   - **`BUFFER_UNDERFLOW`:** Compact `netInBuf`; grow up to `min(session.packetBufferSize, 65,536)` if needed; wait for next `LKBS` chunk (never spin-loop). Trailing undecodable bytes after `EOF_CLOSE` → fatal truncation error.
   - **`CLOSED`:** Drain complete decoded frames already in `lkprDecoderBuf`, then finalize graceful close / terminal state.
 - **Backpressure:** Reader MUST pause `unwrap()` while `appScratchBuf` holds undrained plaintext bytes.
@@ -261,31 +279,52 @@ CREATE TABLE pending_trust_ops (
   - Lower-precedence op arrives while `REVOKE_PEER` row exists → reject (`OperationBlocked`).
 - **Startup recovery gate (runs BEFORE any Nearby/Flow B/Flow C!):** `SELECT * FROM pending_trust_ops ORDER BY requested_at_epoch_ms ASC`. Any row found **immediately fails closed** for that peer (zero caps, Flow B/C blocked), surfaces blocking UI naming this phone & the exact `op_type`, and executes matching **TX 2** (§6.3 / §6.4).
 
-### 6.3 Exact Separate Transaction Boundaries: TX 1 vs. TX 2 (`CA-06`, `CA-13`, `CA-17`)
+### 6.3 Exact Separate Transaction Boundaries & TX 2 Revalidation (`CA-06`, `CA-13`, `CA-17`, `CA-19`, `CA-20`)
 
-> **Atomicity rule (explicit!):** **TX 1** (intent INSERT/upgrade) and **TX 2** (target-row operation + journal DELETE) are **TWO SEPARATE SQLite transactions** — **never** claim atomicity across TX 1 and TX 2. **Inside TX 2 itself**, the `trusted_peers` change **and** `DELETE FROM pending_trust_ops WHERE op_id = ?` execute in **one single atomic `BEGIN IMMEDIATE` transaction** (both commit or both roll back!). **Durable success is reported ONLY after TX 2 commits.**
+> **Atomicity rule (explicit!):** **TX 1** (intent INSERT/upgrade) and **TX 2** (revalidation + target-row operation + journal DELETE) are **TWO SEPARATE SQLite transactions** — **never** claim atomicity across TX 1 and TX 2. **Inside TX 2 itself**, revalidation, the `trusted_peers` change, **and** `DELETE FROM pending_trust_ops WHERE op_id = ?1 AND op_type = ?2` execute in **one single atomic `BEGIN IMMEDIATE` transaction** (both commit or both roll back!). **Durable success is reported ONLY after TX 2 commits.**
+
+**Preventing stale execution after precedence upgrade (`CA-20`):**
+- *Option A (strict end-to-end TX 1→TX 2 actor serialization):* Rejected as the sole guard because crashes, retries, and startup recovery break in-memory queue assumptions.
+- **Option B — Transaction-time journal revalidation inside TX 2's `BEGIN IMMEDIATE` (SELECTED; paired with single-writer DB executor):**
+  1. Re-read current persisted row: `SELECT op_id, op_type, public_key_fingerprint, device_id, pairing_hash, revoked_reason FROM pending_trust_ops WHERE op_id = ?1 LIMIT 1`.
+  2. If **no row** exists for `op_id` → return **`AlreadyCompleted`** (zero changes to `trusted_peers`!).
+  3. **Compare worker's `expectedOpType` against persisted `currentOpType`** (`REVOKE_PEER > FORGET_PEER > CANCEL_PAIRING`):
+     - If `expectedOpType` is **strictly lower precedence** than persisted `currentOpType` (e.g., queued `FORGET_PEER` sees persisted `REVOKE_PEER`) → **ABORT worker without modifying `trusted_peers` or deleting the journal row**, returning **`SupersededByHigherPriorityOp(currentOpType)`**! *(Startup recovery or the higher-priority worker executes the persisted `REVOKE_PEER`!)*
+     - Otherwise execute **strictly the persisted `currentOpType`** using persisted `public_key_fingerprint`, `device_id`, `pairing_hash`, and `revoked_reason`.
+  4. Delete **only** the exact validated journal row:
+     `DELETE FROM pending_trust_ops WHERE op_id = ?1 AND op_type = ?2` (require `changes() == 1`!).
+  5. All normal executions, retries, and startup recovery workers obey the **exact same TX 2 revalidation contract**.
 
 **TX 1 — Intent INSERT / Precedence Upgrade (`BEGIN IMMEDIATE`):**
-Check `SELECT op_id, op_type FROM pending_trust_ops WHERE public_key_fingerprint = ?1 LIMIT 1`. If absent → `INSERT` with `state = 'PENDING_CLEANUP'`. If lower precedence → `UPDATE` row to higher `op_type`, updating `revoked_reason`/`pairing_hash` and `state = 'PENDING_CLEANUP'`. If same `op_type` → keep existing row. If higher precedence → roll back & return `OperationBlocked`. `COMMIT`.
+Check `SELECT op_id, op_type FROM pending_trust_ops WHERE public_key_fingerprint = ?1 LIMIT 1`. Absent → `INSERT` (`state = 'PENDING_CLEANUP'`). Lower precedence → `UPDATE` row in-place to higher `op_type`, updating `revoked_reason`/`pairing_hash` and `state = 'PENDING_CLEANUP'`. Same `op_type` → keep existing row. Higher precedence → roll back & return `OperationBlocked`. `COMMIT`.
 
-**TX 2 — Atomic Execution + Journal Removal (`BEGIN IMMEDIATE`, one per `op_type`):**
+**TX 2 — Atomic Revalidated Execution + Journal Removal (`BEGIN IMMEDIATE`, one per persisted `op_type`):**
 
-| `op_type` | Precondition Check on `trusted_peers` | Action Inside TX 2 (Atomic with `DELETE FROM pending_trust_ops WHERE op_id = ?`) | Missing / `REVOKED` Result |
+| Persisted `op_type` | Precondition Check on `trusted_peers` | Action Inside TX 2 (Atomic with `DELETE FROM pending_trust_ops WHERE op_id = ?1 AND op_type = ?2`) | Missing / Non-Matching / `REVOKED` Result |
 | --- | --- | --- | --- |
-| **`CANCEL_PAIRING`** | Query by `public_key_fingerprint` | If `device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row. | **Missing or different `pairing_hash`:** leave `trusted_peers` untouched, delete journal row (idempotent). **`REVOKED`:** preserve tombstone, delete journal row, show *"This device is revoked on this phone."* |
-| **`FORGET_PEER`** | Query by `public_key_fingerprint` | If `status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row. | **Missing:** delete journal row (`NotFound`/idempotent). **`REVOKED` or `PENDING`:** refuse delete (preserve tombstone/legacy), delete `FORGET_PEER` journal row, return `OperationBlocked`. |
-| **`REVOKE_PEER`** | Query by `public_key_fingerprint` | If `status != 'REVOKED'` (`ACTIVE`/`PENDING`) → `UPDATE trusted_peers SET status = 'REVOKED', revoked_at_epoch_ms = ?1, revoked_reason = ?2, capabilities_json = '{}' WHERE public_key_fingerprint = ?3 AND status != 'REVOKED'` (require `changes() == 1`) + delete journal row. | **Already `REVOKED`:** preserve tombstone/timestamp/reason, delete journal row (`ConflictRevokedExists`). **Missing:** delete journal row (`NotFound`, no tombstone fabricated). |
+| **`CANCEL_PAIRING`** | Query by `public_key_fingerprint` | If `device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row → **`AttemptRowRemoved`**. | **Missing:** delete journal row → **`TargetAlreadyAbsent`**. **Different `pairing_hash` (`ACTIVE`):** leave row **untouched**, delete journal row → **`DifferentPairingHashExists`** (`CA-19`!). **`REVOKED`:** preserve tombstone, delete journal row → **`TargetIsRevoked`**. **`PENDING`:** leave row **untouched**, delete journal row → **`TargetIsLegacyPending`**. |
+| **`FORGET_PEER`** | Query by `public_key_fingerprint` | If `status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row. | **Missing:** delete journal row (`TargetAlreadyAbsent`). **`REVOKED` or `PENDING`:** refuse delete (preserve tombstone/legacy), delete `FORGET_PEER` journal row → `OperationBlocked` (`TargetIsRevoked` / `TargetIsLegacyPending`). |
+| **`REVOKE_PEER`** | Query by `public_key_fingerprint` | If `status != 'REVOKED'` (`ACTIVE`/`PENDING`) → `UPDATE trusted_peers SET status = 'REVOKED', revoked_at_epoch_ms = ?1, revoked_reason = ?2, capabilities_json = '{}' WHERE public_key_fingerprint = ?3 AND status != 'REVOKED'` (require `changes() == 1`) + delete journal row. | **Already `REVOKED`:** preserve tombstone/timestamp/reason, delete journal row (`ConflictRevokedExists`). **Missing:** delete journal row (`TargetAlreadyAbsent`, no tombstone fabricated). |
 
 - **Legacy `PENDING` cleanup** (`deletePendingPeer`): explicit user confirmation (`DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'PENDING'`).
 - **Durable-first ordering (`CA-06`):** Close in-memory gate → `sessionGeneration++` → clear caps → reject new/stale ops → **TX 1 + TX 2 immediately (WITHOUT waiting indefinitely for in-flight work!)** → only *after* TX 2 commits, cancel/await remaining cancellable in-flight work (5 s bound) & disconnect transport. *(Irreversible OS/network side effects already dispatched cannot be undone.)*
 
-### 6.4 Distinct Cancellation States & Crash/Restart Matrix (`CA-01`, `CA-13`, `CA-17`)
+### 6.4 Distinct Cancellation States, Terminal Outcomes & Crash Matrix (`CA-01`, `CA-13`, `CA-17`, `CA-19`)
 
-**4 explicit cancellation states (NEVER tell the user Cancel succeeded before State 4!):**
+**4 explicit cancellation lifecycle states (NEVER show terminal success before TX 2 commits!):**
 1. **`CANCEL_REQUESTED_UI`:** User tapped Cancel; enqueued to actor, **not yet persisted**. UI: *"Cancelling pairing… do not close app yet."*
 2. **`CANCEL_PENDING_PERSISTENCE`:** Actor received Cancel, closed in-memory gate (`sessionGeneration++`, cleared caps, suppressed unsent `0x07`), **TX 1 not yet committed**. UI: *"Saving cancellation… do not close app yet."*
 3. **`CANCEL_DURABLY_ACCEPTED`:** **TX 1 committed** (`pending_trust_ops` row on disk). Crash-safe from here onward! UI: *"Removing saved pairing…"* (still **NOT** completed!).
-4. **`CANCEL_COMPLETED`:** **TX 2 committed** (attempt-scoped `trusted_peers` delete + journal delete atomic!). **ONLY NOW** show: *"On this phone, pairing was cancelled and [device] was removed."* (+ peer reminder if point 4/5: *"On the other phone, [this device] may still be saved — open the other phone and tap Forget [this device]."*).
+4. **`CANCEL_RESOLVED` (reflects exact TX 2 terminal DB outcome — `CA-19`!):**
+
+| # | TX 2 Terminal Outcome (`CA-19`) | `trusted_peers` Effect | Exact User-Visible Message & Reconnect Gate |
+| ---: | --- | --- | --- |
+| 1 | **`AttemptRowRemoved`** | Matching attempt row deleted (`changes() == 1`) | *"On this phone, pairing was cancelled and [device] was removed."* (+ peer reminder if point 4/5: *"On the other phone, [this device] may still be saved — open the other phone and tap Forget [this device]."*). |
+| 2 | **`TargetAlreadyAbsent`** | None (no row existed) | *"On this phone, pairing was cancelled. No saved record for [device] existed (already absent)."* *(Never claim removed by this operation!)* |
+| 3 | **`DifferentPairingHashExists`** | **Untouched** (`ACTIVE` row with different `pairing_hash` preserved!) | **DO NOT say "removed" and do NOT silently clear safety gate!** Keep Flow C **blocked pending explicit user resolution**: *"On this phone, the previous cancellation did not match the current saved record for [device], so the current record was NOT removed. Check [device] in Saved Devices and tap Forget [device] on this phone, or explicitly confirm Keep & Allow Reconnect."* |
+| 4 | **`TargetIsRevoked`** | **Untouched** (`REVOKED` tombstone, reason & timestamp preserved) | *"On this phone, [device] is revoked. The revocation record was preserved."* |
+| 5 | **`TargetIsLegacyPending`** | **Untouched** (never deleted accidentally) | *"On this phone, an older incomplete record for [device] was left unchanged. You can remove it manually in Saved Devices."* |
+| 6 | **`DatabaseError`** | Rolled back; journal row remains intact | Peer stays **fail-closed & blocked**: *"On this phone, cleanup could not be saved yet. [device] stays blocked until you tap Retry Cleanup on this phone."* |
 
 | Crash Boundary | Persisted State on Disk | Behavior on Next Startup |
 | --- | --- | --- |
@@ -376,8 +415,8 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 | # | Scenario | Finding | Layer |
 | ---: | --- | --- | --- |
 | 1–5 | No persisted `PENDING`; 3-gate SAS (`CA-09`); `insertActivePeer` conflicts & rollback (no `0x07`); `forgetActivePeer` (`ACTIVE` only) | **F-02 / F-03 / CA-09 / CHT-08 / CHT-12** | JVM + Emulator |
-| 6 | **Cancel matrix (`CA-01`, `CA-17`):** all 6 points + attempt-scoped cleanup + deterministic `Cancel` vs. `0x07` race + **no false success UI before TX 2 commits** + no later Flow C after completed cancel | **CA-01 / CA-10 / CA-17** | JVM + Emulator |
-| 7 | **Journal crash & TX matrix (`CA-13`, `CA-17`):** death (a) after UI Cancel tap before actor accepts; (b) after actor accepts before TX 1 commit; (c) after TX 1 commit; (d) during TX 2; (e) after TX 2 commit before user ack; (f) restart with **each** `op_type` (`CANCEL_PAIRING`/`FORGET_PEER`/`REVOKE_PEER`); (g) **duplicate journal op** for same peer (`UNIQUE` + precedence upgrade); (h) retry when target row **missing**; (i) retry when target row is **`REVOKED`** | **CA-13 / CA-17 / U-5** | JVM + Emulator |
+| 6 | **Cancel matrix (`CA-01`, `CA-17`, `CA-19`):** all 6 points + deterministic `Cancel` vs. `0x07` race + no false success UI before TX 2 commits + no Flow C after `AttemptRowRemoved`; **distinct outcome tests:** matching hash deletes 1 row (`AttemptRowRemoved`), different hash leaves row untouched & **never** shows `"removed"` & gates Flow C (`DifferentPairingHashExists`), missing row → `TargetAlreadyAbsent`, `REVOKED` preserved (`TargetIsRevoked`), legacy `PENDING` preserved (`TargetIsLegacyPending`), DB fail (`DatabaseError`), restart preserves correct outcome | **CA-01 / CA-10 / CA-17 / CA-19** | JVM + Emulator |
+| 7 | **Journal crash, precedence & stale-worker matrix (`CA-13`, `CA-17`, `CA-20`):** all 5 crash points + restart w/ each `op_type`; **deterministic `FORGET_PEER` → `REVOKE_PEER` upgrade before TX 2 (stale queued Forget worker returns `SupersededByHigherPriorityOp`, final row is `REVOKED` tombstone NOT absent, journal deleted only after Revoke commits!)**; `CANCEL→FORGET`, `CANCEL→REVOKE`, `FORGET→REVOKE`; lower-priority after higher-priority rejected; duplicate same-op; startup recovery racing retry; crash after upgrade before TX 2; zero journal delete by stale worker | **CA-13 / CA-17 / CA-20 / U-5** | JVM + Emulator |
 | 8 | **Durable-first Forget/Revoke (`CA-06`):** hung in-flight op doesn't block DB; DB fail stays fail-closed; repeated calls; irreversible send caveat | **CA-06 / CHT-07** | JVM + Emulator |
 | 9–10 | All 3 valid + 11 invalid `cap_list` vectors + all transcript vectors (incl. `SCHANNEL_LABEL`, `0x07`, **`CA-15` `FLOW_B_ADV` / `0x04` v2 / `0x05` v2**, **`RECONNECT-V2` `0x12`/`R_v2`/`0x13`/`0x14`**) | **CHT-09 / CA-07 / CA-11 / CA-15** | Shared KT/.NET |
 | 11 | **Flow B `flow_b_rendezvous_token` (`CA-15`):** missing/wrong-length token in `0x04` rejected (`0x06(0x0003)`); tampered token breaks `0x04`/`0x05` sigs; non-exact `LKB1:` ignored; erased on completion/failure/cancel/30 s expiry; copied `LKB1:` fails `0x12` with zero Initiator leak | **CA-15 / CA-11** | JVM |
@@ -386,7 +425,7 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 | 15 | **Auth-control vs. app-data separation (`CA-14`):** `0x01`–`0x07`/`0x11`–`0x14` accepted pre-auth; early app-data rejected (`0x06(0x0003)`); Conn 1 rejects all app data | **CA-14** | JVM |
 | 16 | **Staged `RECONNECT-V2` privacy (`CA-11` / `F-08`):** fake candidate gets only 32 B nonce (`0x11`); bounded 3-candidate retry; denylist | **CA-11 / F-08 / CA-02** | JVM |
 | 17 | **Flow A `0x07` barrier:** fast/slow; missing/invalid/wrong-role/transcript/cb/duplicate/premature `0x07` | **CHT-12** | JVM + Emulator |
-| 18 | **`LKBS` + `SSLEngine` buffers (`CA-04`, `CA-12`):** full **16,384 B TLS plaintext record**; **`BUFFER_OVERFLOW` preserves already-produced plaintext bytes on reallocation** & ceiling fail; `BUFFER_UNDERFLOW`; `CLOSED`; split/coalesced `LKPR` & chunks; dup/gap/out-of-order `seq`; backpressure; EOF | **CA-04 / CA-12** | JVM |
+| 18 | **`LKBS` + `SSLEngine` buffers (`CA-04`, `CA-12`, `CA-18`):** full **16,384 B TLS plaintext record**; `BUFFER_OVERFLOW` w/ `position() == 0`; overflow w/ preserved plaintext (`requiredAppSize + preservedBytes <= 32,768`); plaintext fully drained before retry; partial retention under backpressure (decoder full); sufficient remaining capacity for next complete record; provider requirement `> 32,768` fails closed; **no repeated overflow retry loop**; **no lost or duplicated plaintext**; `BUFFER_UNDERFLOW`; `CLOSED`; split/coalesced `LKPR` & chunks; dup/gap/out-of-order `seq`; EOF | **CA-04 / CA-12 / CA-18** | JVM |
 | 19 | **Drain & `0x06` ordering (`CA-05`):** last `0x07` drain (`SUCCESS`/3 s); race w/ `onDisconnected`; `0x06` in every state; wrong-`peerId` ignored | **CA-05 / F-09** | JVM |
 | 20–27 | Relay models (`CHT-02`/`U-10`); DoS-safe QR (`CHT-13`/`CA-09`); device-specific copy (`CA-10`); send bans (`F-10`); directional caps; stale `T` abort; missing `channel_binding`; EC/uint32 fuzz; `U-7` auth gate | **Core / Prior findings** | JVM / Localhost / Shared |
 
@@ -402,7 +441,7 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 - **`U-2`:** Direct `HMAC-SHA-256(qr_secret, qr_tag_input)` vs. `HKDF-SHA-256` derived subkey.
 - **`U-3`:** 3-gate **80-bit SAS** UX & `CA-09` copied-QR copy.
 - **`U-4`:** Low-S ECDSA normalization policy.
-- **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, durable-first `forgetActivePeer`/`revokePeer`, attempt-scoped cancel cleanup, **proposed Schema v2 `pending_trust_ops` journal (`UNIQUE(public_key_fingerprint)`, TX 1/TX 2, startup recovery gate, `CA-13`/`CA-17`)**, **`0x04`/`0x05` v2 `flow_b_rendezvous_token` (`CA-15`)**, optional future pairwise `lookup_secret` (`CA-16`), `0x07`, actor drain/precedence, and legacy `PENDING` discard UX.
+- **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, durable-first `forgetActivePeer`/`revokePeer`, attempt-scoped cancel cleanup & **`CA-19` 6 distinct terminal outcomes**, **proposed Schema v2 `pending_trust_ops` journal (`UNIQUE(public_key_fingerprint)`, TX 1/TX 2, `CA-20` TX 2 revalidation, startup recovery gate)**, **`0x04`/`0x05` v2 `flow_b_rendezvous_token` (`CA-15`)**, optional future pairwise `lookup_secret` (`CA-16`), `0x07`, actor drain/precedence, and legacy `PENDING` discard UX.
 - **`U-6`:** Ratify §9.1 rate limits (incl. Flow C *Ready to Receive* 3-fail auto-stop, `CA-16`), cooldowns, valid-`qr_tag`/invalid-sig policy (`CHT-13`), residual copied-QR risk (`CA-09`), and revoked-peer temp-session policy.
 - **`U-7`:** Ratify device identity key auth policy (`setUserAuthenticationRequired(false)` + separate auth/keys for high-risk actions).
 - **`U-8`:** Offline QR library (`CameraX + zxing-core` vs. alt), `CAMERA` timing, `String` exposure handling.
@@ -419,4 +458,5 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 | Revision 3.3–3.3.2 | 2026-12-29 | Antigravity | `F-01`–`F-13`, `CHT-01`–`CHT-13` (RFC 9846 §7.5, `0x07` barrier, DoS-safe QR, Python 3.15.0 vectors). |
 | Revision 3.3.3 | 2026-12-30 | Antigravity | `CA-01`–`CA-10` (6 cancel points, rendezvous, RFC 9266 §4.1 lifecycle, `LKBS`, actor drain, durable-first Forget/Revoke, Schannel `cbLabel = 25`, §3.6 TLS config, `CA-09` copy, `CA-10` recovery). |
 | Revision 3.3.4 | 2026-12-30 | Antigravity | `CA-11`–`CA-14` (`RECONNECT-V2` `0x11`–`0x14`, 3-buffer `SSLEngine` model, proposed `pending_trust_ops` journal, auth-control vs. app-data separation). |
-| **Revision 3.3.5 (Task 3.3G.3.5)** | **2026-12-30** | **Antigravity** | **Applied `CA-15`–`CA-17` + `CA-12` plaintext-preservation clarification:** replaced `HMAC-SHA-256(T, ...)` with **CSPRNG 128-bit one-time `flow_b_rendezvous_token`** carried in encrypted `0x04` v2 and bound into `0x04`/`0x05` v2 signatures (new Python 3.15.0 vectors, `CA-15`); corrected Responder SPKI privacy wording to recognize `SHA-256(responder_spki_der)` as a stable pseudonymous device ID + Ready-to-Receive warning/60 s/3-fail auto-stop + deferred `lookup_secret` (`CA-16`); split cancel into 4 explicit states (`CANCEL_REQUESTED_UI` → `CANCEL_PENDING_PERSISTENCE` → `CANCEL_DURABLY_ACCEPTED` → `CANCEL_COMPLETED`), defined exact **TX 1 / atomic TX 2** boundaries, added `UNIQUE(public_key_fingerprint)` with precedence `REVOKE_PEER > FORGET_PEER > CANCEL_PAIRING`, missing/`REVOKED`/duplicate handling, and crash matrix (`CA-17`); mandated preserving already-produced plaintext on `BUFFER_OVERFLOW` reallocation (`CA-12`). **Status remains `PROPOSED — NOT YET SECURITY-APPROVED`; `F-08`, `U-1`, `U-5`, `U-9`, and `U-10` remain open.** |
+| Revision 3.3.5 | 2026-12-30 | Antigravity | `CA-15`–`CA-17` + `CA-12` plaintext-preservation clarification (CSPRNG 128-bit `flow_b_rendezvous_token`, Responder SPKI privacy correction, 4 cancel states, TX 1 / atomic TX 2, `UNIQUE(public_key_fingerprint)`). |
+| **Revision 3.3.6 (Task 3.3G.3.6)** | **2026-12-30** | **Antigravity** | **Applied `CA-18`–`CA-20`:** drain-first + `requiredAppSize + preservedBytes <= 32,768` overflow capacity rule, max 1 reallocation, and 6-case `BUFFER_OVERFLOW` table (`CA-18`); **6 distinct TX 2 `CANCEL_PAIRING` terminal outcomes** (`AttemptRowRemoved`, `TargetAlreadyAbsent`, `DifferentPairingHashExists` blocking reconnect w/o `"removed"` copy, `TargetIsRevoked`, `TargetIsLegacyPending`, `DatabaseError`) (`CA-19`); selected **Option B transaction-time journal revalidation inside TX 2 `BEGIN IMMEDIATE`** preventing stale lower-precedence workers from overwriting upgraded journal ops (`SupersededByHigherPriorityOp`, `WHERE op_id = ?1 AND op_type = ?2`) (`CA-20`). **Status remains `PROPOSED — NOT YET SECURITY-APPROVED`; `F-08`, `U-1`, `U-5`, `U-9`, and `U-10` remain open.** |
