@@ -1,24 +1,25 @@
-# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.3.11, Revision 3.3.11)
+# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.3.12, Revision 3.3.12 — Final Consolidation)
 
-**Status:** **PROPOSED — NOT YET SECURITY-APPROVED. PAIRING, RECONNECT, TLS, STORAGE-WRITE, JOURNAL & CAPABILITY PROTOCOLS NOT IMPLEMENTED.**
-**Revision:** Revision 3.3.11 (addresses ChatGPT independent review findings `CA-28`–`CA-29` on Revision 3.3.10; preserves `CA-01`–`CA-27`, `CHT-01`–`CHT-13`, and `F-01`–`F-13`)
+**Status:** **PROPOSED — NOT YET SECURITY-APPROVED. PAIRING, RECONNECT, TLS, STORAGE-WRITE & CAPABILITY PROTOCOLS NOT IMPLEMENTED.**
+**Revision:** Revision 3.3.12 (**Final planned documentation consolidation** — removes the proposed Schema v2 journal architecture and simplifies Cancel, Forget, and Revoke to single atomic `BEGIN IMMEDIATE` SQLite transactions on existing Schema v1 `trusted_peers`)
 **Author:** Antigravity (architecture documentation & foundation owner)
-**Security Reviewers (next gate):** Claude Account 1 & ChatGPT (independent re-review required before any implementation)
-**Prior External Review:** Claude Account 1 approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` v1 schema/foundations & backup exclusions). Third review verdict on Revision 3.2: **B — Approve with Changes**. Reviews produced `CA-01`–`CA-10` (Rev 3.3.3), `CA-11`–`CA-14` (Rev 3.3.4), `CA-15`–`CA-17` (Rev 3.3.5), `CA-18`–`CA-20` (Rev 3.3.6), `CA-21`–`CA-23` (Rev 3.3.7), `CA-24`–`CA-25` (Rev 3.3.8), `CA-26` (Rev 3.3.9), `CA-27` (Rev 3.3.10), and `CA-28`–`CA-29` (Rev 3.3.11). **NO pairing, QR, reconnect, TLS, Forget, journal, migration, or capability-enforcement protocol is approved.**
-**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `00838d681c78e03395310957d685579669d4879c` (28 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
+**Security Reviewers (next gate):** Claude Account 1 & ChatGPT (independent review of this consolidated design required before any implementation)
+**Prior External Review:** Claude Account 1 approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` v1 schema/foundations & backup exclusions). Third review verdict on Revision 3.2: **B — Approve with Changes**. Prior reviews produced `CA-01`–`CA-29` (Revs 3.3.3–3.3.11); journal-specific proposals from Revs 3.3.4–3.3.11 are **superseded** by Rev 3.3.12 (see §2). **NO pairing, QR, reconnect, TLS, Forget, Revoke, migration, or capability-enforcement protocol is approved.**
+**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `65d42afc1ca88fd717425c4f67a622bab40260e5` (29 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
 
 Related: [PAIRING.md](PAIRING.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), [MASTER_ARCHITECTURE.md](MASTER_ARCHITECTURE.md), [CONNECTIVITY_ENGINE.md](CONNECTIVITY_ENGINE.md), [API.md](API.md), [AI_DECISION_LOG.md](AI_DECISION_LOG.md), [STATUS.md](STATUS.md).
 
 > **Approval & Implementation Boundary**
 > - **Implemented & CI-verified foundations only:** `DeviceIdentityProvider` (Task 3.3B-1), `TrustedDeviceStore` v1 schema/storage & backup exclusions (Task 3.3B-2), P-256/SQLite runtime hardening + API 35 emulator CI (Task 3.3B-D), local-only identity bootstrap & Home "This Device" card (Task 3.3C), temporary session hardening & `LINKPROTO` v2 correlation (Tasks 3.3E / 3.3E.1).
-> - **NOT approved / NOT implemented:** QR invitation generation/scanning, `CAMERA` permission, `LKPR` wire protocol (incl. `0x04` v2 `flow_b_rendezvous_token`, `0x07`, and `RECONNECT-V2` `0x11`–`0x14`), `LKBS` chunk adapter, TLS 1.3 transport / `SSLEngine` framing, `Payload.Type.STREAM`, Nearby `getRawAuthenticationToken()`, `LK1:` / `LKB1:` rendezvous advertising, `insertActivePeer`, `forgetActivePeer`, attempt-scoped cancel cleanup, proposed schema v2 `pending_trust_ops` journal, durable-first Forget/Revoke barrier, in-memory pairing consent flow, trusted reconnect, binary capability codec, directional capability enforcement, and end-to-end encrypted data channels.
-> - **Open blockers & gates preserved:** **`F-08`** (open pending `CA-11`/`CA-16` approval), **`U-1`** (hard blocker), **`U-5`** (hard blocker for pairing implementation until commit, cancellation, journal/migration, storage, and revocation contracts are approved), **`U-9`** (blocker for Windows channel-binding implementation), and **`U-10`** (hard gate before file, screen, clipboard, or remote-control payloads).
+> - **NOT approved / NOT implemented:** QR invitation generation/scanning, `CAMERA` permission, `LKPR` wire protocol (incl. `0x04` v2 `flow_b_rendezvous_token`, `0x07`, and `RECONNECT-V2` `0x11`–`0x14`), `LKBS` chunk adapter, TLS 1.3 transport / `SSLEngine` framing, `Payload.Type.STREAM`, Nearby `getRawAuthenticationToken()`, `LK1:` / `LKB1:` rendezvous advertising, `insertActivePeer`, atomic `CANCEL_PAIRING` / `FORGET_PEER` / `REVOKE_PEER` operations, in-memory pairing consent flow, trusted reconnect, binary capability codec, directional capability enforcement, and end-to-end encrypted data channels. *(The previously proposed Schema v2 journal architecture was **removed and superseded** in Revision 3.3.12.)*
+> - **Open blockers & gates preserved:** **`F-08`** (open pending `CA-11`/`CA-16` approval), **`U-1`** (hard blocker), **`U-5`** (hard blocker for pairing implementation until `insertActivePeer`, single-transaction Cancel/Forget/Revoke, SPKI verification, commit, and recovery limitations are approved), **`U-9`** (blocker for Windows channel-binding implementation), and **`U-10`** (hard gate before file, screen, clipboard, or remote-control payloads).
+> - **Final documentation freeze:** Revision 3.3.12 is the final planned consolidation. Do not create routine micro-revisions or reintroduce defensive journal machinery; wait for independent review of this consolidated design before any implementation.
 
 ---
 
 ## 1. Existing Architecture & Verified Repository Facts
 
-Inspected directly on `feat/android-nearby-prototype` (`00838d681c78e03395310957d685579669d4879c`):
+Inspected directly on `feat/android-nearby-prototype` (`65d42afc1ca88fd717425c4f67a622bab40260e5`):
 
 | Capability | Verified Status | Evidence |
 | --- | --- | --- |
@@ -30,81 +31,42 @@ Inspected directly on `feat/android-nearby-prototype` (`00838d681c78e03395310957
 | Version-aware runtime permissions (API 26–35; no location on 33+) | **Verified (code + 6 unit tests)** | `permissions/NearbyPermissionHelper.kt` |
 | Transport abstraction (`LocalTransport`) | **Verified (code)** | `transport/LocalTransport.kt` |
 | Task 3.3B-1: `DeviceIdentityProvider` (Keystore P-256, `setUserAuthenticationRequired(false)`) | **Verified (JVM + API 35 emulator CI `52300554285`)** | `identity/AndroidKeystoreDeviceIdentityProvider.kt` (line 105) |
-| Task 3.3B-2: `TrustedDeviceStore` (`SQLiteOpenHelper` v1 under `noBackupFilesDir`) + backup rules | **Verified (JVM + API 35 emulator CI `52300554285`)** *(No `insertActivePeer`, `forgetActivePeer`, attempt-scoped cleanup, or `pending_trust_ops` journal yet)* | `trust/TrustedDeviceStore.kt`, `trust/SqliteTrustedDeviceStore.kt`, `trust/TrustedDeviceSchema.kt` |
+| Task 3.3B-2: `TrustedDeviceStore` (`SQLiteOpenHelper` v1 under `noBackupFilesDir`) + backup rules | **Verified (JVM + API 35 emulator CI `52300554285`)** *(Uses `db.beginTransaction()` inside `synchronized(writeLock)` — not `beginTransactionNonExclusive()` / `IMMEDIATE`; no `insertActivePeer`, `CANCEL_PAIRING`, `FORGET_PEER`, or `REVOKE_PEER` yet)* | `trust/TrustedDeviceStore.kt`, `trust/SqliteTrustedDeviceStore.kt`, `trust/TrustedDeviceSchema.kt` |
 | Existing `CapabilityCodec.decodeStrict()` | **Verified (lenient JSON — NOT canonical for cross-platform signing)** | `trust/TrustedDeviceModels.kt` |
 | Task 3.3C: Local device identity bootstrap & Home "This Device" card | **Verified (CI `52319876574`, `52341365421`, `52341374854`; real-device persistence PENDING)** | `identity/LocalIdentityBootstrap.kt`, `state/PrototypeViewModel.kt`, `ui/screens/HomeScreen.kt` |
 | Tasks 3.3E & 3.3E.1: Temporary session hardening, atomic `PING` & outgoing-request race guard | **Verified (CI `52341365421` & `52341374854`: 67/67 JVM, 3/3 API 35 emulator)** | `state/PrototypeViewModel.kt`, `nearby/NearbyConnectionsAdapter.kt`, `PrototypeViewModelTest.kt` |
-| `getRawAuthenticationToken()`, `Payload.Type.STREAM`, `LKBS`, `insertActivePeer`, `forgetActivePeer`, `pending_trust_ops`, QR pairing (`LKPR`), `0x04` v2 token, `0x07`, `RECONNECT-V2` (`0x11`–`0x14`), TLS 1.3 transport, binary `cap_list`, E2E data channel | **NOT APPROVED / NOT IMPLEMENTED** | Deferred (`U-1`, `U-5`, `U-9`, `U-10`) |
+| `getRawAuthenticationToken()`, `Payload.Type.STREAM`, `LKBS`, `insertActivePeer`, atomic `CANCEL_PAIRING` / `FORGET_PEER` / `REVOKE_PEER`, QR pairing (`LKPR`), `0x04` v2 token, `0x07`, `RECONNECT-V2` (`0x11`–`0x14`), TLS 1.3 transport, binary `cap_list`, E2E data channel | **NOT APPROVED / NOT IMPLEMENTED** | Deferred (`U-1`, `U-5`, `U-9`, `U-10`) |
 
 ---
 
 ## 2. Review Finding Resolution Matrices
 
-### 2.1 Revision 3.3.11 Review Corrections (`CA-28`–`CA-29`, New)
+### 2.1 Revision 3.3.12 — Final Design Simplification & Superseded Journal Proposals
 
-| ID | Severity | Finding (Review of Rev 3.3.10) | Revision 3.3.11 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-28** | **Medium** | Path B Keep & Allow Reconnect (§6.4) validated database-column equality (`public_key_fingerprint`, `device_id`, `status`, `pairing_hash`) without parsing and cryptographically recomputing `SHA-256(trusted_peers.public_key_spki_der)` | Updated Path B to a strict 10-step `BEGIN IMMEDIATE` transaction that parses/validates canonical P-256 SPKI and verifies `lower(hex(SHA-256(public_key_spki_der))) == public_key_fingerprint` **before** refreshing `observed_pairing_hash` or deleting the `RESOLUTION_REQUIRED` marker. Any SPKI/digest/identity failure leaves `trusted_peers` untouched, retains the journal marker, atomically transitions to `IDENTITY_RESOLUTION_REQUIRED` (`changes() == 1`, rollback on failure), blocks Flow B/Flow C/caps, and withdraws Keep & Allow Reconnect. | §6.2, §6.4, §10.1, §11 / **Design completed — needs review (`U-5` Hard Blocker)** |
-| **CA-29** | **Medium** | §6.3 TX 1 returned `TargetAlreadyAbsent` when `trusted_peers` had no row, leaving unclear whether an **existing** `IDENTITY_RESOLUTION_REQUIRED` journal row should be cleared — risking a permanent orphaned block | Split missing-target handling cleanly into **Case A** (fresh Forget/Revoke with no journal row → check conflicts, return `TargetAlreadyAbsent` without inserting journal or tombstone) and **Case B** (existing `IDENTITY_RESOLUTION_REQUIRED` journal row → check fingerprint, canonical `device_id`, and recomputed SPKI digest across candidate rows; if no matching/conflicting/unverifiable record exists, delete **only** the exact guarded journal row with `changes() == 1` and commit before reporting `TargetAlreadyAbsent`; if any conflict exists, retain `IDENTITY_RESOLUTION_REQUIRED` and return `TargetIdentityConflict`). | §6.2–§6.4, §10.1, §11 / **Design completed — needs review (`U-5` Hard Blocker)** |
+Revision 3.3.12 removes the proposed Schema v2 `pending_trust_ops` journal architecture (including its five `recovery_*` snapshot columns, separate TX 1/TX 2 workflow, startup journal recovery worker, operation-precedence machinery, `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS` workflows, journal-specific `RESOLUTION_REQUIRED`/`IDENTITY_RESOLUTION_REQUIRED` states, Path A/Path B journal recovery, orphan-journal cleanup, and journal-only crash/test matrices). **Cancel, Forget, and Revoke are now three independent single atomic `BEGIN IMMEDIATE` (`SQLiteDatabase.beginTransactionNonExclusive()`) operations directly on the existing Schema v1 `trusted_peers` table (§6).**
 
-### 2.2 Revision 3.3.10 Review Corrections (`CA-27`, Preserved)
+### 2.2 Disposition of Journal-Related Findings (`CA-13`, `CA-17`, `CA-19`, `CA-20`, `CA-22`–`CA-29`)
 
-| ID | Severity | Finding (Review of Rev 3.3.9) | Revision 3.3.10 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-27** | **Medium** | Rev 3.3.9 required Forget/Revoke recovery TX 2 to validate the `"user-confirmed target snapshot"`, but proposed Schema v2 `pending_trust_ops` had no durable columns to persist that snapshot across a crash between TX 1 and TX 2 | Added 5 structured durable snapshot columns (`recovery_snapshot_version`, `recovery_target_device_id`, `recovery_target_status`, `recovery_target_pairing_hash`, `recovery_target_spki_sha256`) with strict NULL-safe `CHECK` constraints (preserving canonical `device_id` and `CANCEL_PAIRING` `pairing_hash`). TX 1 recomputes `SHA-256(public_key_spki_der)`, verifies the displayed UI snapshot, and persists the snapshot atomically. TX 2 and startup recovery validate the snapshot + recomputed SPKI digest before any destructive op; missing/malformed/changed targets never mutate `trusted_peers` and atomically return to `IDENTITY_RESOLUTION_REQUIRED` (clearing snapshot). *(Extended by **`CA-29`** for missing-target orphan-journal cleanup.)* | §6.2–§6.4, §10.1, §11 / **Design completed — needs review (`U-5` Hard Blocker)** |
+| ID | Original Topic | Revision 3.3.12 Disposition | Preserved Non-Journal Safety Rule |
+| --- | --- | --- | --- |
+| **CA-13** | Durable crash-safe gate across process death | **SUPERSEDED (Rev 3.3.12 — journal removed)** | Honest crash limitation documented (§6.6): uncommitted user intent is **not** guaranteed to survive a crash; startup loads/validates store and never auto-reconnects. |
+| **CA-17** | 4-state cancellation, TX 1/TX 2 & journal dedup | **Journal/TX 1–TX 2 parts SUPERSEDED (Rev 3.3.12)** | Distinct user-visible states/outcomes and honest copy preserved (§6.3–§6.5); never claim removed/revoked before commit succeeds. |
+| **CA-19** | Distinct terminal outcomes for `CANCEL_PAIRING` | **Preserved (simplified to single transaction)** | `AttemptRowRemoved`, `PairingAttemptMismatch`, `TargetAlreadyAbsent`, `TargetIsRevoked`, `TargetIsLegacyPending`, `TargetIdentityInvalid`, `DatabaseError` (§6.3). |
+| **CA-20** | Stale TX 2 worker after journal precedence upgrade | **SUPERSEDED (Rev 3.3.12 — no queued journal workers)** | Single-transaction re-read + `sessionGeneration++` + live snapshot check inside `beginTransactionNonExclusive()` prevents stale mutations (§6.2). |
+| **CA-22** | Persisting `DifferentPairingHashExists` as `RESOLUTION_REQUIRED` | **SUPERSEDED (Rev 3.3.12 — journal removed)** | `CANCEL_PAIRING` leaves different-hash `ACTIVE` row untouched, returns `PairingAttemptMismatch`, never auto-reconnects, and requires explicit user action (§6.3). |
+| **CA-23** | Reverse TX 2 mismatch & startup recovery worker | **SUPERSEDED (Rev 3.3.12 — journal/worker removed)** | Eliminated completely by removing the two-phase journal and startup worker. |
+| **CA-24** | SQLite `CHECK` NULL semantics on `resolution_code` | **SUPERSEDED (Rev 3.3.12 — `pending_trust_ops` removed)** | Principle retained for any future SQL constraints; existing Schema v1 `TrustedDeviceSchema.kt` is unchanged. |
+| **CA-25** | Path B complete identity tuple & `TargetIdentityMismatch` | **Path B/journal parts SUPERSEDED (Rev 3.3.12)** | Complete identity tuple + SPKI check preserved directly inside `CANCEL_PAIRING`, `FORGET_PEER`, and `REVOKE_PEER` (§6.2–§6.5). |
+| **CA-26** | Dedicated `IDENTITY_RESOLUTION_REQUIRED` state | **SUPERSEDED (Rev 3.3.12 — journal removed)** | Corrupt targets fail closed with `TargetIdentityInvalid`, stay unchanged, block operations on that target, and do not block unrelated valid peers (§6.6). |
+| **CA-27** | Five durable `recovery_*` snapshot columns | **SUPERSEDED (Rev 3.3.12 — journal removed)** | In-memory user-confirmed snapshot is compared against the live row inside the single atomic transaction; stale confirmation fails closed (`ConfirmationStale`, §6.2–§6.5). |
+| **CA-28** | Path B SPKI verification before Keep & Allow Reconnect | **Path B NOT APPLICABLE (removed in Rev 3.3.12)** | **Cryptographic SPKI parsing + `SHA-256(public_key_spki_der)` verification PRESERVED** inside all three single-transaction operations (§6.2–§6.5). |
+| **CA-29** | Orphan-journal cleanup when target record is missing | **Orphan-journal cleanup NOT APPLICABLE (journal removed in Rev 3.3.12)** | **Exact-target missing-record behavior PRESERVED:** `TargetAlreadyAbsent` with no fabricated deletion, no fabricated tombstone, and truthful UI copy (§6.3–§6.5). |
 
-### 2.3 Revision 3.3.9 Review Corrections (`CA-26`, Preserved / Extended)
-
-| ID | Severity | Finding (Review of Rev 3.3.8) | Revision 3.3.9 / 3.3.10 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-26** | **Medium** | `TargetIdentityMismatch` retained the journal row in `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS`, causing the Authoritative Startup Recovery Worker to repeatedly re-select and retry a non-retryable mismatch indefinitely | Selected dedicated **`state = 'IDENTITY_RESOLUTION_REQUIRED'`** (`resolution_code = NULL`, `observed_pairing_hash = NULL`). *(Extended by **`CA-27`** in Rev 3.3.10 with durable 5-column user-confirmed recovery snapshots so Forget/Revoke startup recovery never acts on an unconfirmed or changed target.)* | §6.2–§6.4, §10.1, §11 / **Extended by `CA-27` — needs review (`U-5` Hard Blocker)** |
-
-### 2.4 Revision 3.3.8 Review Corrections (`CA-24`–`CA-25`, Preserved / Extended)
-
-| ID | Severity | Finding (Review of Rev 3.3.7) | Revision 3.3.8 / 3.3.9 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-24** | **Medium** | Proposed `pending_trust_ops` `CHECK` constraint used `resolution_code IN ('DifferentPairingHashExists')` without `IS NOT NULL`; under SQLite NULL semantics, `RESOLUTION_REQUIRED` + `NULL` `resolution_code` evaluated to `NULL` and would be accepted | Updated constraint to explicitly require **`resolution_code IS NOT NULL AND resolution_code = 'DifferentPairingHashExists'`** (with `op_type = 'CANCEL_PAIRING'`, `observed_pairing_hash IS NOT NULL`, `length(observed_pairing_hash) = 32`) when `state = 'RESOLUTION_REQUIRED'`, and `resolution_code IS NULL` / `observed_pairing_hash IS NULL` otherwise (including the new `'IDENTITY_RESOLUTION_REQUIRED'` state added by `CA-26`). Audited **every** proposed `CHECK` / `NOT NULL` constraint in `pending_trust_ops`. | §6.2, §10.1, §11 / **Design completed — needs review (`U-5` Hard Blocker)** |
-| **CA-25** | **Medium** | Path B Keep & Allow Reconnect did not explicitly compare `trusted_peers.device_id` against `pending_trust_ops.device_id`, and normal `CANCEL_PAIRING` TX 2 left unexpected `device_id` on an `ACTIVE` row unspecified | Required Path B's single `BEGIN IMMEDIATE` transaction to validate the **complete identity tuple** across both journal and `trusted_peers`. Added fail-closed **`ResolutionIdentityMismatch`** (Path B) and **`TargetIdentityMismatch`** (normal `CANCEL_PAIRING` TX 2). *(Extended by **`CA-26`** in Rev 3.3.9 to transition durably to `state = 'IDENTITY_RESOLUTION_REQUIRED'` so startup recovery never retries indefinitely.)* | §6.3–§6.4, §10.1, §11 / **Extended by `CA-26` — needs review (`U-5` Hard Blocker)** |
-
-### 2.5 Revision 3.3.7 Review Corrections (`CA-21`–`CA-23`, Preserved / Extended)
-
-| ID | Severity | Finding (Review of Rev 3.3.6) | Revision 3.3.7 / 3.3.8 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-21** | **Medium** | Conflicting `SSLEngine` `BUFFER_OVERFLOW` rules (§3.4 prohibited `unwrap()` while plaintext remained yet also described reallocating with preserved plaintext and retrying) | Selected **strict drain-before-retry** as the single unambiguous policy: preserve all produced plaintext, drain into `lkprDecoderBuf`, pause `unwrap()` if decoder is full, require `appScratchBuf.position() == 0` before any retry, clear/compact only when empty, and grow an **empty** buffer at most once per overflow up to `32,768` B if `requiredAppSize` does not fit. Removed the preserved-plaintext reallocation-and-retry exception. | §3.4, §10.1 / **Design completed — needs prototype validation** |
-| **CA-22** | **Medium** | `DifferentPairingHashExists` deleted the `pending_trust_ops` journal row, so the blocking safety gate would not survive process restart | Extended proposed Schema v2 `pending_trust_ops` with **`state = 'RESOLUTION_REQUIRED'`**, constrained **`resolution_code`**, and **`observed_pairing_hash`** (32 B snapshot). *(Extended by **`CA-24`** `IS NOT NULL` `CHECK` fix and **`CA-25`** complete identity tuple validation in Rev 3.3.8.)* | §6.2–§6.4, §10.1 / **Extended by `CA-24`/`CA-25` — needs review (`U-5` Hard Blocker)** |
-| **CA-23** | **Medium** | TX 2 revalidation handled `expectedOpType < persisted.op_type` but left the reverse mismatch (`expectedOpType > persisted.op_type`) and startup-worker contract underspecified | Specified bidirectional TX 2 worker revalidation: Normal/Retry Workers fail closed with **`ExpectedOperationNotPersisted(expectedOpType, persistedOpType)`** when `expectedOpType > persisted.op_type` (zero mutation, zero journal delete, journal retained), and fail closed with **`ResolutionRequired`** when `state = 'RESOLUTION_REQUIRED'`. Defined a separate **Authoritative Startup Recovery Worker** (no stale `expectedOpType`, `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS` only). | §6.3, §10.1, §11 / **Design completed — needs review (`U-5` Hard Blocker)** |
-
-### 2.6 Revision 3.3.6 Review Corrections (`CA-18`–`CA-20`, Preserved / Extended)
-
-| ID | Severity | Finding (Review of Rev 3.3.5) | Revision 3.3.6 / 3.3.7 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-18** | **Medium** | `BUFFER_OVERFLOW` check `newBuf.remaining() > 0` did not guarantee capacity for the next complete TLS plaintext record | *(Superseded by **`CA-21`** in Rev 3.3.7.)* Replaced preserved-plaintext reallocation-and-retry exception with **strict drain-before-retry** (`position() == 0` required before retry; empty-buffer growth up to `32,768` B; max 1 reallocation per overflow; fail closed if `> 32,768` B or repeated overflow despite sufficient capacity). | §3.4, §10.1 / **Superseded by `CA-21` — needs prototype validation** |
-| **CA-19** | **Medium** | Generic `CANCEL_COMPLETED` UI said `"[device] was removed"` even when a different-hash `ACTIVE` row remained or row was already absent | Split into **6 distinct terminal outcomes** (`AttemptRowRemoved`, `TargetAlreadyAbsent`, `DifferentPairingHashExists`, `TargetIsRevoked`, `TargetIsLegacyPending`, `DatabaseError`). *(Extended by **`CA-22`** in Rev 3.3.7 so `DifferentPairingHashExists` persists as `RESOLUTION_REQUIRED` across restarts.)* | §6.3–§6.5, §10.1 / **Extended by `CA-22` — needs review (`U-5` Hard Blocker)** |
-| **CA-20** | **Medium** | Queued TX 2 worker holding stale in-memory `op_type` (e.g., `FORGET_PEER`) could execute after TX 1 upgraded the peer's journal row to `REVOKE_PEER` | Selected **Option B (Transaction-time journal revalidation inside TX 2's `BEGIN IMMEDIATE`)** with `WHERE op_id = ?1 AND op_type = ?2`. *(Extended by **`CA-23`** in Rev 3.3.7 with reverse-mismatch `ExpectedOperationNotPersisted` and separate Authoritative Startup Recovery Worker.)* | §6.2–§6.3, §10.1 / **Extended by `CA-23` — needs review (`U-5` Hard Blocker)** |
-
-### 2.7 Revision 3.3.5 Review Corrections (`CA-15`–`CA-17` + `CA-12` Clarification, Preserved)
-
-| ID | Severity | Finding (Review of Rev 3.3.4) | Revision 3.3.5 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-15** | **Medium** | `LKB1:` + `hex(rendezvous_tag_b)` used `HMAC-SHA-256(T, ...)` without a valid secret key and lacked complete derivation rules | Replaced `HMAC-SHA-256(T, ...)` with **CSPRNG 128-bit one-time `flow_b_rendezvous_token`** generated by Flow A's Issuer after Step 5, delivered in encrypted **`0x04 PAIR_ISSUER_PROOF`**, and bound into both **`issuer_full_sig_input_v2`** and **`consent_sig_input_v2`** (no new `msg_type`; no secret derived from `T`; RAM-only 30 s single-use). Compared alternatives, specified missing/malformed/copy handling, and embedded Python 3.15.0 golden vectors. | §4.5–§4.6, §5.2, §7.5, §10.1 / **Design completed — needs review** |
-| **CA-16** | **Medium** | Rev 3.3.4 said disclosing `responder_spki_der` in `0x12` revealed `"not any peer ID"` — misleading because its SHA-256 **is** the pseudonymous device ID | Corrected terminology explicitly: `responder_spki_der` is public-key material whose SHA-256 is a **stable pseudonymous device identifier** (`device_id`), allowing nearby correlation of *Ready to Receive* appearances (without automatically revealing real-world identity). Evaluated v1 residual risk + mandatory **Ready-to-Receive privacy warning**, 60 s window, bounded attempts (3 failed/60 s → auto-stop), and deferred Schema v2 pairwise `lookup_secret` alternative. | §7.3, §7.5, §11 / **Documented residual risk — needs review (`F-08` stays OPEN)** |
-| **CA-17** | **Medium** | Cancellation lifecycle conflated actor receipt with durable `pending_trust_ops` intent acceptance; separate transaction boundaries & per-peer dedup unspecified | Split into **4 explicit states** (`CANCEL_REQUESTED_UI` → `CANCEL_PENDING_PERSISTENCE` → `CANCEL_DURABLY_ACCEPTED` → `CANCEL_COMPLETED`) with honest UI copy at each stage. Specified **exact TX 1 (intent INSERT/upgrade) and atomic TX 2 (target-row op + journal delete)** for `CANCEL_PAIRING`, `FORGET_PEER`, and `REVOKE_PEER`, added **`UNIQUE (public_key_fingerprint)`** with precedence `REVOKE_PEER > FORGET_PEER > CANCEL_PAIRING`, missing/`REVOKED`/duplicate handling, and complete crash/restart matrix. | §6.2–§6.5, §10.1 / **Design completed — needs review & migration approval (`U-5` Hard Blocker)** |
-| **CA-12 (clarification)** | **Medium** | `BUFFER_OVERFLOW` grow-once did not explicitly state how already-produced plaintext in `appScratchBuf` is preserved | Explicitly mandated draining/copying `[0, appScratchBuf.position())` before replacing `appScratchBuf` (never discard buffered plaintext!) per Oracle `SSLEngine` guidance, keeping all existing ceilings & fail-closed checks. | §3.4, §10.1 / **Design completed — needs prototype validation** |
-
-### 2.8 Revision 3.3.4 Review Corrections (`CA-11`–`CA-14`, Preserved)
-
-| ID | Severity | Finding (Review of Rev 3.3.3) | Revision 3.3.4 / 3.3.5 Disposition | Section / Status |
-| --- | --- | --- | --- | --- |
-| **CA-11** | **Medium** | `0x11` leaked static IDs / `pairing_hash` to fake Nearby candidates (`F-08`) | Staged Responder-first `RECONNECT-V2` (`0x11` 32 B nonce only → `0x12` Responder proof → Initiator verifies → `0x13` → `0x14`). Responder SPKI privacy wording corrected in Rev 3.3.5 (`CA-16`). | §7.3, §7.5 / **Needs review (`F-08` stays OPEN)** |
-| **CA-12** | **Medium** | 4,096 B max decrypted `LKPR` buffer too small for 16,384 B TLS plaintext record | 3-buffer model (`netInBuf` / `appScratchBuf` cap 32,768 B / `lkprDecoderBuf` 4,096 B) + status handling + Rev 3.3.5 plaintext-preservation rule. | §3.4 / **Needs review & prototype validation** |
-| **CA-13** | **Medium** | In-memory fail-closed gate does not survive process death | Proposed Schema v2 `pending_trust_ops` journal; TX 1 / TX 2 & UI states tightened in Rev 3.3.5 (`CA-17`). | §6.2–§6.5 / **Needs review (`U-5` Hard Blocker)** |
-| **CA-14** | **Low/Medium** | Contradictory `"Zero application-level LKPR messages"` wording in §3.6 | Explicit auth-control (`0x01`–`0x07`, `0x11`–`0x14`) vs. prohibited pre-auth app-data separation. | §3.6, §4.5, §7.4 / **Needs review** |
-
-### 2.9 Earlier Audit Matrices (`CA-01`–`CA-10`, `CHT-01`–`CHT-13`, `F-01`–`F-13`, Preserved)
+### 2.3 Preserved Non-Journal Audit Findings (`CA-01`–`CA-12`, `CA-14`–`CA-16`, `CA-18`, `CA-21`, `CHT-01`–`CHT-13`, `F-01`–`F-13`)
 
 | Matrix | Summary of Preserved Dispositions | Open / Blocked Items |
 | --- | --- | --- |
-| **`CA-01`–`CA-10`** | `CA-01`: 6 cancel points + attempt-scoped cleanup (`CA-13`/`CA-17`). `CA-02`: Flows A/B/C rendezvous (`CA-15`). `CA-03`: RFC 9266 §4.1 `LKPR-PAIR-V1`/`LKPR-SESSION-V1`. `CA-04`: `LKBS` adapter (`CA-12`). `CA-05`: actor drain & precedence. `CA-06`: durable-first Forget/Revoke (`CA-13`/`CA-17`). `CA-07`: Schannel `cbLabel = 25`. `CA-08`: §3.6 TLS config (`CA-14`). `CA-09`: copied-QR residual DoS copy. `CA-10`: device-specific recovery prompts. | `U-1`, `U-5`, `U-6`, `U-9` |
+| **`CA-01`–`CA-12`, `CA-14`–`CA-16`, `CA-18`, `CA-21`** | `CA-01`: 6 cancel points + attempt-scoped single-transaction cleanup (§6.3). `CA-02`: Flows A/B/C rendezvous (`CA-15`). `CA-03`: RFC 9266 §4.1 `LKPR-PAIR-V1`/`LKPR-SESSION-V1`. `CA-04`: `LKBS` adapter (`CA-12`). `CA-05`: actor drain & precedence. `CA-06`: close gate + commit immediately without waiting indefinitely for hung network ops. `CA-07`: Schannel `cbLabel = 25`. `CA-08`: §3.6 TLS config (`CA-14`). `CA-09`: copied-QR residual DoS copy. `CA-10`: device-specific recovery prompts (§6.7). `CA-11`/`CA-16`: `RECONNECT-V2` + Responder SPKI privacy warning (`F-08` stays **OPEN**). `CA-12`/`CA-18`/`CA-21`: 3-buffer `SSLEngine` model + **strict drain-before-retry** (`CA-18` superseded by `CA-21`, §3.4). `CA-14`: auth-control vs. app-data separation. `CA-15`: CSPRNG 128-bit `flow_b_rendezvous_token` bound in `0x04`/`0x05`. | **`F-08` OPEN**, `U-1`, `U-5`, `U-6`, `U-9` |
 | **`CHT-01`–`CHT-13`** | `CHT-01`: distinct conns. `CHT-02`: relay models. `CHT-03`: `TLS 1.3 encrypted transport + channel-bound app-layer device auth`. `CHT-04`: API 26–35 matrix. `CHT-05`: `.NET #112529` unreleased. `CHT-06`: one-way `STREAM` / `BYTES`-only. `CHT-07`: serial actor. `CHT-08`: v1 schema SQL. `CHT-09`: Python 3.15.0 vectors (+ `CA-15` v2 vectors). `CHT-10`: §9.1 limits. `CHT-11`: **RFC 9846** §7.5 (TLS 1.2 excluded, `conscrypt-android:2.10.0`). `CHT-12`: signed `0x07` barrier. `CHT-13`: DoS-safe QR consumption. | `U-1`, `U-5`, `U-6`, `U-9` |
 | **`F-01`–`F-13`** | `F-01`: `raw_auth_token` (`U-1`). `F-02`: 3-gate SAS. `F-03`: storage/cancel/revocation (`U-5`). `F-04`: binary `cap_list`. `F-05`: `0x07` barrier. `F-06`: E2E encryption (`U-10`). `F-07`: DoS-safe QR. **`F-08`: pre-auth identity leak (`CA-11`/`CA-16` — OPEN!)**. `F-09`: peer-ID `0x06`. `F-10`: send ban pre-`0x14`/`0x13`. `F-11`: BLE ad length (`P12`). `F-12`: ZXing `String`. `F-13`: generic `0x06(0x0004)`. | **`F-08` OPEN**, `U-1`, `U-5`, `U-6`, `U-10` |
 
@@ -283,241 +245,155 @@ Existing `CapabilityCodec.decodeStrict()` is lenient JSON — never use for sign
   - Sends **`0x04 PAIR_ISSUER_PROOF`**: `LP(issuer_full_sig_v2) || LP(flow_b_rendezvous_token)` over encrypted TLS 1.3 Conn 1.
 - **Step 7 (Scanner):** Require `flow_b_rendezvous_token.size == 16` (missing/wrong length → reject `0x06(0x0003)` and abort!). Verify `issuer_full_sig_v2` over `T` **and** `flow_b_rendezvous_token`. Store token **in memory only** for the Flow B window.
 - **Step 8 — 3-Gate Confirmation & `0x05` v2:** Bind `LP(flow_b_rendezvous_token)` into **`consent_sig_input_v2 = LP("PROJECTLINK-PAIR-V1-CONSENT") || LP(0x0001) || LP("ROLE:<ISSUER|SCANNER>") || LP(T) || LP(flow_b_rendezvous_token) || LP(granted_cap_list)`** so **both** devices cryptographically confirm the exact same rendezvous token before writing `ACTIVE`.
-- **Step 9:** `COMMITTING_A` (`insertActivePeer`, backed by `pending_trust_ops` journal on cancel, §6.4) → `0x07` → `AWAIT_PEER_COMMIT_ACK` → `FLOW_A_COMPLETE` → drain `0x07` → `close_notify` → `EOF_CLOSE` → disconnect Conn 1 → enter Flow B (§7.5).
+- **Step 9:** `COMMITTING_A` (`insertActivePeer`, single-transaction cancel on abort, §6.3) → `0x07` → `AWAIT_PEER_COMMIT_ACK` → `FLOW_A_COMPLETE` → drain `0x07` → `close_notify` → `EOF_CLOSE` → disconnect Conn 1 → enter Flow B (§7.5).
 
 ---
 
-## 6. Storage Contracts, Cancellation States & Exact Journal Transactions (`CA-13`, `CA-17`)
+## 6. Storage Contracts & Single-Transaction Atomic Operations
 
-**`PROPOSED — NOT YET IMPLEMENTED`** *(`U-5` **HARD BLOCKER**! Existing schema v1 has `local_device_identity` and `trusted_peers` only; **`pending_trust_ops` is a proposed Schema v2 migration — NOT implemented!**)*
+**`PROPOSED — NOT YET IMPLEMENTED`** *(`U-5` **HARD BLOCKER**! Uses the existing implemented Schema v1 tables `local_device_identity` and `trusted_peers` in `TrustedDeviceSchema.kt` — **no Schema v2 migration or separate journal table is proposed.**)*
 
 ### 6.1 `insertActivePeer` (`CHT-08`)
 
-Single-writer off-main-thread executor (`BEGIN IMMEDIATE`; note existing `SqliteTrustedDeviceStore.kt` uses `db.beginTransaction()` inside `synchronized(writeLock)`). Validate canonical P-256 SPKI, derive `fp` and `device_id = "dev_" + fp` locally, require 32 B `pairing_hash`, local-only `capabilities_json` (`'{}'` or `'{"ping_pong":true}'`). Check both `public_key_fingerprint` and `device_id`; mismatch → roll back + `DatabaseError`; existing `ACTIVE`/`REVOKED`/`PENDING` → typed conflict; else `INSERT OR IGNORE ... 'ACTIVE'`, require `changes() == 1`. Zero `INSERT OR REPLACE`.
+Run off the main thread on the single-writer executor inside one `IMMEDIATE` transaction using Android's **`SQLiteDatabase.beginTransactionNonExclusive()`** *(note: existing v1 `SqliteTrustedDeviceStore.kt` uses `db.beginTransaction()` inside `synchronized(writeLock)`, which is `EXCLUSIVE`, not `IMMEDIATE`)*. Validate canonical NIST P-256 SPKI DER, derive `fp = lower(hex(SHA-256(spki_der)))` and canonical `device_id = 'dev_' || fp` locally, require 32-byte `pairing_hash`, and store local-only `capabilities_json` (`'{}'` or `'{"ping_pong":true}'`). Check both `public_key_fingerprint` and `device_id`; mismatch → roll back + `DatabaseError`; existing `ACTIVE`/`REVOKED`/`PENDING` → typed conflict; else `INSERT OR IGNORE ... 'ACTIVE'`, require `changes() == 1`. **Zero `INSERT OR REPLACE`.**
 
-### 6.2 Proposed Durable Journal (`pending_trust_ops` — Schema v2 Proposal, `CA-13`, `CA-17`, `CA-22`, `CA-24`, `CA-26`, `CA-27`, `CA-28`, `CA-29`)
+### 6.2 Common Atomic Transaction Contract & Cryptographic Identity Verification
 
-```sql
--- PROPOSED SCHEMA v2 ONLY — NOT IMPLEMENTED, NO MIGRATION CREATED (`U-5`)
--- UNIQUE(public_key_fingerprint) guarantees at most ONE pending journal / resolution row per peer!
-CREATE TABLE pending_trust_ops (
-    op_id                        TEXT PRIMARY KEY NOT NULL,
-    op_type                      TEXT NOT NULL CHECK (op_type IN ('CANCEL_PAIRING', 'FORGET_PEER', 'REVOKE_PEER')),
-    public_key_fingerprint       TEXT NOT NULL UNIQUE CHECK (length(public_key_fingerprint) = 64 AND public_key_fingerprint NOT GLOB '*[^0-9a-f]*'),
-    device_id                    TEXT NOT NULL CHECK (device_id = 'dev_' || public_key_fingerprint), -- canonical; NEVER overwritten with inconsistent stored device_id!
-    pairing_hash                 BLOB,              -- exact 32 B required for CANCEL_PAIRING attempt; NULL allowed for FORGET/REVOKE
-    revoked_reason               TEXT,              -- required for REVOKE_PEER
-    requested_at_epoch_ms        INTEGER NOT NULL CHECK (requested_at_epoch_ms >= 0),
-    state                        TEXT NOT NULL CHECK (state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS', 'RESOLUTION_REQUIRED', 'IDENTITY_RESOLUTION_REQUIRED')),
-    resolution_code              TEXT,              -- non-NULL iff state = 'RESOLUTION_REQUIRED' (`CA-22`, `CA-24`)
-    observed_pairing_hash        BLOB,              -- exact 32 B snapshot of conflicting ACTIVE row iff RESOLUTION_REQUIRED (`CA-22`)
-    -- Durable user-confirmed recovery snapshot (`CA-27`); required iff op_type IN ('FORGET_PEER','REVOKE_PEER') AND state IN ('PENDING_CLEANUP','CLEANUP_IN_PROGRESS')
-    recovery_snapshot_version    INTEGER,           -- value 1 when present; NULL otherwise
-    recovery_target_device_id    TEXT,              -- exact stored trusted_peers.device_id confirmed by user (may differ from canonical device_id!)
-    recovery_target_status       TEXT,              -- exact stored trusted_peers.status confirmed by user ('PENDING'|'ACTIVE'|'REVOKED')
-    recovery_target_pairing_hash BLOB,              -- exact 32 B stored trusted_peers.pairing_hash confirmed by user
-    recovery_target_spki_sha256  BLOB,              -- exact 32 B SHA-256 recomputed from stored trusted_peers.public_key_spki_der
-    CHECK (op_type != 'CANCEL_PAIRING' OR (pairing_hash IS NOT NULL AND length(pairing_hash) = 32)),
-    CHECK (op_type != 'REVOKE_PEER' OR revoked_reason IS NOT NULL),
-    CHECK ((state = 'RESOLUTION_REQUIRED'
-            AND op_type = 'CANCEL_PAIRING'
-            AND resolution_code IS NOT NULL
-            AND resolution_code = 'DifferentPairingHashExists')
-           OR (state != 'RESOLUTION_REQUIRED'
-               AND resolution_code IS NULL)),
-    CHECK ((state = 'RESOLUTION_REQUIRED' AND observed_pairing_hash IS NOT NULL AND length(observed_pairing_hash) = 32)
-           OR (state != 'RESOLUTION_REQUIRED' AND observed_pairing_hash IS NULL)),
-    CHECK ((op_type IN ('FORGET_PEER', 'REVOKE_PEER')
-            AND state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS')
-            AND recovery_snapshot_version IS NOT NULL AND recovery_snapshot_version = 1
-            AND recovery_target_device_id IS NOT NULL AND length(recovery_target_device_id) > 0
-            AND recovery_target_status IS NOT NULL AND recovery_target_status IN ('PENDING', 'ACTIVE', 'REVOKED')
-            AND recovery_target_pairing_hash IS NOT NULL AND length(recovery_target_pairing_hash) = 32
-            AND recovery_target_spki_sha256 IS NOT NULL AND length(recovery_target_spki_sha256) = 32
-            AND lower(hex(recovery_target_spki_sha256)) = public_key_fingerprint)
-           OR (NOT (op_type IN ('FORGET_PEER', 'REVOKE_PEER')
-                    AND state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS'))
-               AND recovery_snapshot_version IS NULL
-               AND recovery_target_device_id IS NULL
-               AND recovery_target_status IS NULL
-               AND recovery_target_pairing_hash IS NULL
-               AND recovery_target_spki_sha256 IS NULL))
-);
-```
-- **Why 5 structured durable recovery snapshot columns (`CA-27`):**
-  - Captures the exact `trusted_peers` security-relevant target record confirmed by the user (`recovery_target_device_id`, `recovery_target_status`, `recovery_target_pairing_hash`, `recovery_target_spki_sha256`) plus explicit `recovery_snapshot_version = 1` — surviving crashes between TX 1 and TX 2 without relying on in-memory UI state.
-  - **No column overloading:** `pending_trust_ops.device_id` remains the canonical `'dev_' || public_key_fingerprint`; `pending_trust_ops.pairing_hash` remains strictly the original `CANCEL_PAIRING` attempt hash.
-  - **Clearable ONLY on explicit transitions:** The 5 `recovery_*` columns may be cleared strictly by (1) atomic journal deletion at valid terminal TX 2 completion, or (2) atomic transition back to `state = 'IDENTITY_RESOLUTION_REQUIRED'` when validation fails / target changes.
-  - **Honest cryptographic boundary (`CA-27`, `CA-28`):** Neither `TrustedDeviceSchema.kt` (`trusted_peers`) nor proposed `pending_trust_ops` enforces a SQL cryptographic link between `public_key_spki_der` and `public_key_fingerprint`. SQL `CHECK` enforces lengths, non-NULLness, enum values, and hex equivalence `lower(hex(recovery_target_spki_sha256)) = public_key_fingerprint` **only**. Application code MUST parse/validate the canonical P-256 SPKI and recompute `SHA-256(trusted_peers.public_key_spki_der)` in **TX 1, TX 2, startup recovery, AND Path B Keep & Allow Reconnect (`CA-28`)** — and in `CA-29` conflict checks where applicable.
-  - **Orphan-journal clearing (`CA-29`):** An existing `IDENTITY_RESOLUTION_REQUIRED` row whose target record is genuinely absent (no matching row by fingerprint, canonical `device_id`, or recomputed SPKI digest) is cleared atomically by its exact guarded `DELETE` (`changes() == 1`) during explicit Forget/Revoke recovery (§6.3 / §6.4); it is **never** cleared while any conflicting or unverifiable record remains.
-- **Why dedicated `IDENTITY_RESOLUTION_REQUIRED` instead of overloading `RESOLUTION_REQUIRED` (`CA-26`):**
-  - **Structural separation:** `RESOLUTION_REQUIRED` handles `DifferentPairingHashExists` (valid identity tuple; Path A Forget or Path B Keep & Allow Reconnect allowed). `IDENTITY_RESOLUTION_REQUIRED` handles `TargetIdentityMismatch` / `ResolutionIdentityMismatch` / snapshot-validation failures (**NO** Keep & Allow Reconnect; explicit Forget or Revoke only).
-  - **Zero `CA-24` weakening:** Keeps `resolution_code IS NOT NULL AND resolution_code = 'DifferentPairingHashExists'` and 32 B `observed_pairing_hash IS NOT NULL` strictly intact for `RESOLUTION_REQUIRED`, while `IDENTITY_RESOLUTION_REQUIRED` enforces `resolution_code IS NULL`, `observed_pairing_hash IS NULL`, and all 5 `recovery_*` columns `NULL`.
-  - **Applicable across `op_type`:** Any TX 2 (`CANCEL_PAIRING`, `FORGET_PEER`, or `REVOKE_PEER`) hitting an unsafe identity or snapshot mismatch can transition atomically to `IDENTITY_RESOLUTION_REQUIRED` without violating `CHECK` constraints or re-entering a startup retry loop.
-  - **SQL-level Path B guard:** Path B requires `state = 'RESOLUTION_REQUIRED' AND resolution_code = 'DifferentPairingHashExists'`, making it structurally impossible for an `IDENTITY_RESOLUTION_REQUIRED` row to match Path B's deletion query.
-- **SQLite `CHECK` NULL-semantics audit (`CA-24`, re-verified with `CA-26` and `CA-27`):** SQLite treats a `CHECK` expression evaluating to `NULL` as **passing** (only `FALSE` / `0` rejects). Every constraint in `pending_trust_ops` was audited:
-  - `op_id`, `op_type`, `public_key_fingerprint`, `device_id`, `requested_at_epoch_ms`, and `state` carry explicit `NOT NULL`, so their column `CHECK` predicates cannot evaluate to `NULL`.
-  - `pairing_hash` (for `CANCEL_PAIRING`), `revoked_reason` (for `REVOKE_PEER`), `observed_pairing_hash` (for `RESOLUTION_REQUIRED`), and **all 5 `recovery_*` columns** (for retryable `FORGET_PEER`/`REVOKE_PEER`) carry explicit `IS NOT NULL` guards before any equality, `IN`, `length`, or `hex` comparison. *(Non-NULL empty-string checks on `revoked_reason` and `typeof(...)` storage-class checks for `BLOB`/`INTEGER` remain application-layer checks or optional future hardening — not claimed enforced by SQL above.)*
-  - **`resolution_code` (`CA-24` fix):** Explicitly requires `resolution_code IS NOT NULL AND resolution_code = 'DifferentPairingHashExists'` when `state = 'RESOLUTION_REQUIRED'`, and `resolution_code IS NULL` + `observed_pairing_hash IS NULL` for **all** other states (`PENDING_CLEANUP`, `CLEANUP_IN_PROGRESS`, `IDENTITY_RESOLUTION_REQUIRED`). Allowed `op_type` values remain unchanged.
-- **Single-row precedence per peer (`CA-17`, `CA-22`, `CA-26`, `CA-27`):** `REVOKE_PEER` > `FORGET_PEER` > `CANCEL_PAIRING`.
-  - Same `op_type` requested again while `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS` → idempotent reuse/retry of existing row (never duplicates; does **not** overwrite a valid snapshot with an unverified one!).
-  - Same/lower `CANCEL_PAIRING` requested while `state IN ('RESOLUTION_REQUIRED', 'IDENTITY_RESOLUTION_REQUIRED')` → keep existing blocked row untouched (do **not** silently clear, downgrade, or overwrite).
-  - Higher-precedence op (`FORGET_PEER` or `REVOKE_PEER`) arrives while lower-precedence row exists (including **`RESOLUTION_REQUIRED`** or **`IDENTITY_RESOLUTION_REQUIRED`** `CANCEL_PAIRING`, or **`IDENTITY_RESOLUTION_REQUIRED`** `FORGET_PEER` upgraded to `REVOKE_PEER`) → TX 1 **must first verify the `trusted_peers` SPKI digest and match the user-displayed UI snapshot** (`CA-27`), then atomically upgrade in-place inside `BEGIN IMMEDIATE`, setting `state = 'PENDING_CLEANUP'`, `resolution_code = NULL`, `observed_pairing_hash = NULL`, and persisting all 5 verified `recovery_*` columns.
-  - Explicit user-confirmed retry of the *same* `FORGET_PEER` or `REVOKE_PEER` while `state = 'IDENTITY_RESOLUTION_REQUIRED'` → TX 1 verifies SPKI digest + displayed UI snapshot, then transitions `state = 'PENDING_CLEANUP'` with the fresh 5-column snapshot **only after fresh explicit user confirmation** (never automatically on startup!).
-  - Lower-precedence op arrives while `REVOKE_PEER` row exists → reject (`OperationBlocked`).
-- **Startup recovery gate (runs BEFORE any Nearby/Flow B/Flow C! `CA-22`, `CA-23`, `CA-26`, `CA-27`):**
-  - **Step 1 — Blocking check (ALL rows):** `SELECT * FROM pending_trust_ops ORDER BY requested_at_epoch_ms ASC`. Any row found **immediately fails closed** for that peer (zero caps; Nearby, Flow B, and Flow C blocked).
-  - **Step 2 — Retryable cleanup dispatch ONLY:** `SELECT op_id FROM pending_trust_ops WHERE state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS') ORDER BY requested_at_epoch_ms ASC` → dispatch the separate **Authoritative Startup Recovery Worker** (§6.3). For `FORGET_PEER`/`REVOKE_PEER`, the worker **may execute destructively ONLY when all 5 durable `recovery_*` snapshot columns are present, valid, and match the live `trusted_peers` row including recomputed `SHA-256(public_key_spki_der)`** — otherwise it MUST NOT delete/revoke and MUST transition back to `IDENTITY_RESOLUTION_REQUIRED` clearing the snapshot!
-  - **Step 3 — Non-retrying durable blocked states (NEVER auto-retried!):**
-    - **`state = 'RESOLUTION_REQUIRED'`:** surface persistent blocking UI requiring explicit user decision (**Path A: Forget** or **Path B: Keep & Allow Reconnect**, §6.4). Do **NOT** auto-retry `CANCEL_PAIRING` or delete the marker.
-    - **`state = 'IDENTITY_RESOLUTION_REQUIRED'`:** surface persistent blocking UI explaining that this phone's saved identity record is inconsistent and requiring explicit user decision (**Forget inconsistent saved device** or **Revoke inconsistent saved device**, §6.4). **Do NOT auto-retry, do NOT silently repair, do NOT offer Keep & Allow Reconnect, and keep Nearby/Flow B/Flow C and all peer capabilities blocked across repeated restarts.**
+Every mutating trusted-device operation (**`CANCEL_PAIRING`**, **`FORGET_PEER`**, and **`REVOKE_PEER`**) is completely independent and executes its identity verification and database mutation inside **one single `BEGIN IMMEDIATE` SQLite transaction**.
 
-### 6.3 Exact Separate Transaction Boundaries, Bidirectional TX 2 Revalidation & Startup Worker (`CA-06`, `CA-13`, `CA-17`, `CA-19`, `CA-20`, `CA-22`, `CA-23`, `CA-25`, `CA-26`, `CA-27`, `CA-29`)
+- **Android SQLite transaction mapping:** Use **`SQLiteDatabase.beginTransactionNonExclusive()`** for `BEGIN IMMEDIATE` *(never describe `beginTransaction()` as `IMMEDIATE` — `beginTransaction()` acquires an `EXCLUSIVE` lock)*. Pair with the single-writer off-main-thread executor (`synchronized(writeLock)`). On `SQLiteDatabaseLockedException` / busy or any exception, roll back cleanly and report an honest error.
+- **No slow work inside the transaction:** Never display dialogs, perform network I/O, await peer callbacks, or run unrelated slow work while holding the SQLite transaction open.
+- **Mandatory 11-step sequence:**
+  1. Close the relevant in-memory session gate for the target peer.
+  2. Increment the session generation (`sessionGeneration++`).
+  3. Clear active capabilities and reject new/stale operations immediately (durable-first ordering, `CA-06`: do not wait indefinitely for hung in-flight network ops).
+  4. Start the `IMMEDIATE` database transaction (`beginTransactionNonExclusive()`).
+  5. Re-read **only** the exact target record from `trusted_peers` by `public_key_fingerprint`. *(Do not scan unrelated rows!)*
+  6. **Cryptographic identity verification (application code — SQL column equality alone is NEVER proof!):**
+     - Parse and validate `trusted_peers.public_key_spki_der` as canonical NIST P-256 SPKI DER (§4.4; reject compressed points, `POINT_INFINITY`, off-curve points, RSA, P-384, Ed25519, or malformed DER).
+     - Recompute `computed_fp = SHA-256(trusted_peers.public_key_spki_der)`.
+     - Require `lower(hex(computed_fp)) == trusted_peers.public_key_fingerprint` and equal to the requested fingerprint.
+     - Require `trusted_peers.device_id == 'dev_' || trusted_peers.public_key_fingerprint`.
+     - Validate relevant `status` and 32-byte `pairing_hash`.
+  7. Compare live security-relevant fields (`public_key_fingerprint`, `device_id`, `status`, `pairing_hash`, recomputed SPKI digest) against the **user-confirmed snapshot** (or confirmed pairing-attempt context for `CANCEL_PAIRING`) captured when explicit confirmation was obtained.
+  8. Perform **only** the requested database mutation using a guarded `WHERE` predicate.
+  9. Verify affected-row count (`changes() == 1`).
+  10. Commit (`setTransactionSuccessful()` then `endTransaction()`).
+  11. Report success **only after commit returns**.
+- **On any validation or DB failure:** roll back (`endTransaction()` without `setTransactionSuccessful()`), leave `trusted_peers` unchanged, keep the in-memory gate closed for that session, and return an honest typed error.
 
-> **Atomicity rule (explicit!):** **TX 1** (intent INSERT/upgrade) and **TX 2** (revalidation + target-row operation + journal DELETE or `RESOLUTION_REQUIRED` transition) are **TWO SEPARATE SQLite transactions** — **never** claim atomicity across TX 1 and TX 2. **Inside TX 2 itself**, revalidation, the `trusted_peers` change, **and** `DELETE FROM pending_trust_ops WHERE op_id = ?1 AND op_type = ?2` (or durable `UPDATE ... SET state = 'RESOLUTION_REQUIRED'`) execute in **one single atomic `BEGIN IMMEDIATE` transaction** (all commit or all roll back!). **Durable completion is reported ONLY after TX 2 commits.**
+### 6.3 `CANCEL_PAIRING` (Attempt-Scoped Single-Transaction Cancel)
 
-**Preventing stale or mismatched execution (`CA-20`, `CA-23`):**
-- *Option A (strict end-to-end TX 1→TX 2 actor serialization):* Rejected as the sole guard because crashes, retries, and startup recovery break in-memory queue assumptions.
-- **Option B — Bidirectional transaction-time journal revalidation inside TX 2's `BEGIN IMMEDIATE` (SELECTED; paired with single-writer DB executor):**
-  Two distinct worker entry points exist:
-  1. **Normal / Retry Operation Worker (`expectedOpType` supplied by caller):** Re-reads `SELECT op_id, op_type, state, public_key_fingerprint, device_id, pairing_hash, revoked_reason, resolution_code, observed_pairing_hash, recovery_snapshot_version, recovery_target_device_id, recovery_target_status, recovery_target_pairing_hash, recovery_target_spki_sha256 FROM pending_trust_ops WHERE op_id = ?1 LIMIT 1` and evaluates strictly:
+Deletes **only** the exact saved record belonging to the confirmed pairing attempt — never another pairing just because it shares the same device identity.
 
-| Persisted Journal State vs. Worker `expectedOpType` | Required TX 2 Outcome (`CA-20`, `CA-23`) | `trusted_peers` / Journal Effect |
+- **Preconditions (inside the single `IMMEDIATE` transaction):**
+  - Exact matching `public_key_fingerprint`
+  - Canonical `device_id == 'dev_' || public_key_fingerprint`
+  - Exact matching 32-byte `pairing_hash` of the cancelled pairing attempt
+  - `status = 'ACTIVE'`
+  - Valid canonical NIST P-256 SPKI and matching recomputed `SHA-256(public_key_spki_der)`
+- **Guarded mutation:**
+  ```sql
+  DELETE FROM trusted_peers
+   WHERE public_key_fingerprint = ?1
+     AND device_id = ?2
+     AND pairing_hash = ?3
+     AND status = 'ACTIVE';
+  ```
+  Require **`changes() == 1`**, then commit.
+- **Outcomes & exact user-visible behavior:**
+
+| Outcome | Database Effect | Required UI & Reconnect Behavior |
 | --- | --- | --- |
-| **No row for `op_id`** | **`AlreadyCompleted`** | Zero mutation, zero delete. |
-| **`state = 'RESOLUTION_REQUIRED'`** | **`ResolutionRequired(resolution_code)`** | **Fail closed.** Zero mutation, zero delete (resolved only via explicit Path A / Path B §6.4 or TX 1 upgrade to `FORGET_PEER`/`REVOKE_PEER`). |
-| **`state = 'IDENTITY_RESOLUTION_REQUIRED'`** | **`IdentityResolutionRequired`** | **Fail closed (`CA-26`).** Zero mutation, zero delete, **no automatic retry** (resolved only via explicit user-confirmed Forget or Revoke §6.4; **NO** Keep & Allow Reconnect). |
-| **`expectedOpType < persisted.op_type`** (stale lower-priority worker, e.g., queued `FORGET_PEER` sees `REVOKE_PEER`) | **`SupersededByHigherPriorityOp(persisted.op_type)`** | **Fail closed.** Zero mutation, **zero delete**; higher-priority persisted op remains intact for its worker / startup recovery. |
-| **`expectedOpType > persisted.op_type`** (reverse mismatch, e.g., `REVOKE_PEER` worker sees `FORGET_PEER` or `CANCEL_PAIRING`) | **`ExpectedOperationNotPersisted(expectedOpType, persisted.op_type)`** | **Fail closed.** Zero mutation, **zero delete**, journal row retained! Caller must **never** run the weaker persisted op or delete the journal row under the stronger expectation — must re-run/verify TX 1 or surface error. |
-| **`expectedOpType == persisted.op_type`** AND `state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS')` | Execute persisted `op_type` (table below) | Target mutation + `DELETE FROM pending_trust_ops WHERE op_id = ?1 AND op_type = ?2` (require `changes() == 1`), **except** `DifferentPairingHashExists` (`RESOLUTION_REQUIRED`, `CA-22`) and `TargetIdentityMismatch` (`IDENTITY_RESOLUTION_REQUIRED`, `CA-26`), which **retain** the row durably. |
+| **`AttemptRowRemoved`** | Exact matching `ACTIVE` row deleted (`changes() == 1`) | *"On this phone, pairing was cancelled and [device] was removed."* (+ peer reminder if post-consent: *"On the other phone, [this device] may still be saved — open the other phone and tap Forget [this device]."*). |
+| **`PairingAttemptMismatch`** | **Untouched** (`ACTIVE` row with different `pairing_hash` preserved) | **Do NOT delete or modify the saved record and do NOT automatically reconnect.** *"On this phone, the previous pairing attempt did not match the existing saved record for [device]. The existing saved record remains on this phone."* |
+| **`TargetAlreadyAbsent`** | None (no row existed) | *"On this phone, pairing was cancelled. No saved record for [device] existed."* *(Never claim a row was deleted.)* |
+| **`TargetIsRevoked`** | **Untouched** (`REVOKED` tombstone, reason & timestamp preserved) | *"On this phone, [device] is revoked. The revocation record was preserved."* |
+| **`TargetIsLegacyPending`** | **Untouched** | *"On this phone, an older incomplete record for [device] was left unchanged. You can remove it manually in Saved Devices."* |
+| **`TargetIdentityInvalid`** | **Untouched** (fail closed) | *"On this phone, the saved identity record for [device] could not be verified and was left unchanged."* |
+| **`DatabaseError`** | Full rollback | *"On this phone, pairing cancellation could not be saved. Please try again."* |
 
-  2. **Authoritative Startup Recovery Worker (`CA-23`, `CA-26`, `CA-27`, NO caller `expectedOpType`):**
-     - Selects **strictly** `SELECT op_id FROM pending_trust_ops WHERE state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS') ORDER BY requested_at_epoch_ms ASC` (**never** selects or auto-retries `state = 'RESOLUTION_REQUIRED'` or `state = 'IDENTITY_RESOLUTION_REQUIRED'`).
-     - Still opens TX 2 `BEGIN IMMEDIATE`, re-reads the complete row (incl. all 5 `recovery_*` snapshot columns) by `op_id`, re-checks `state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS')` (if row disappeared → `AlreadyCompleted`; if `RESOLUTION_REQUIRED` → `ResolutionRequired`; if `IDENTITY_RESOLUTION_REQUIRED` → `IdentityResolutionRequired`; all zero mutation/delete).
-     - **Durable snapshot gate (`CA-27`):** For `FORGET_PEER` and `REVOKE_PEER`, startup recovery **may execute destructively ONLY when all 5 durable `recovery_*` columns are present, valid (`version == 1`, valid enum/lengths, `lower(hex(recovery_target_spki_sha256)) == public_key_fingerprint`), and match the live `trusted_peers` row including recomputed `SHA-256(public_key_spki_der)`.** It must **never** reconstruct confirmation from current DB values alone. If the snapshot is absent, malformed, or inconsistent, TX 2 MUST leave `trusted_peers` untouched and atomically transition to `state = 'IDENTITY_RESOLUTION_REQUIRED'` clearing the snapshot (`changes() == 1`; rollback on failure) for explicit user resolution.
+### 6.4 `FORGET_PEER` (Explicit Single-Transaction Removal)
 
-**TX 1 — Intent INSERT / Precedence Upgrade, Durable Snapshot Capture & Missing-Target Handling (`BEGIN IMMEDIATE`, `CA-27`, `CA-29`):**
-1. **For `FORGET_PEER` / `REVOKE_PEER` (incl. recovery from `IDENTITY_RESOLUTION_REQUIRED`):**
-   - Display current saved record (and any identity discrepancy) to the user and obtain explicit confirmation for the named operation (Forget or Revoke).
-   - Inside `BEGIN IMMEDIATE`, re-read any existing `pending_trust_ops` row (`op_id`, `op_type`, `public_key_fingerprint`, `device_id`, `state`), verifying `journal.device_id == 'dev_' || journal.public_key_fingerprint` if present. Then re-read `trusted_peers` by `public_key_fingerprint`.
-   - **If `trusted_peers` has NO row for `public_key_fingerprint` (`CA-29` — split Case A vs. Case B!):**
-     - First check for any identity conflict: (i) `SELECT ... FROM trusted_peers WHERE device_id = ?1` using canonical `'dev_' || public_key_fingerprint`, **and** (ii) recompute `SHA-256(public_key_spki_der)` across candidate/stored `trusted_peers` rows where applicable *(note: bounded local peer table; if any row's SPKI cannot be parsed/verified or hashes to `public_key_fingerprint`, treat as conflict!)*.
-     - **If ANY conflicting or unverifiable row exists:** **fail closed** → do **NOT** clear or delete any journal row, do **NOT** mutate `trusted_peers`, retain `state = 'IDENTITY_RESOLUTION_REQUIRED'` if present, and return **`TargetIdentityConflict`** (manual recovery required; never auto-clear an ambiguous conflict!).
-     - **Case A — Fresh request (NO existing journal row) and NO conflict:** return **`TargetAlreadyAbsent`** immediately without inserting any journal row, creating a tombstone, or claiming a saved record was deleted.
-     - **Case B — Existing `IDENTITY_RESOLUTION_REQUIRED` journal row and NO conflict:** execute the guarded terminal cleanup inside this `BEGIN IMMEDIATE` transaction:
-       ```sql
-       DELETE FROM pending_trust_ops
-        WHERE op_id = ?1
-          AND op_type = ?2
-          AND public_key_fingerprint = ?3
-          AND device_id = ?4
-          AND state = 'IDENTITY_RESOLUTION_REQUIRED';
-       ```
-       Require **`changes() == 1`** (else roll back completely and return `DatabaseError`). **`COMMIT` before reporting `TargetAlreadyAbsent`.** Do **NOT** create a tombstone or claim a saved record was deleted. *(If no row exists on a repeated tap after commit, return **`AlreadyCompleted`** idempotently.)*
-     - *(Existing `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS` row with no target row falls through to TX 2 `TargetAlreadyAbsent`; existing `RESOLUTION_REQUIRED` row with missing target escalates to `IDENTITY_RESOLUTION_REQUIRED` per `CA-25`/`CA-26` or clears only via explicit Forget/Revoke Case B once verified conflict-free.)*
-   - **If `trusted_peers` row exists:** parse/validate canonical P-256 `public_key_spki_der` and recompute `computed_fp = SHA-256(trusted_peers.public_key_spki_der)` in application code. If `public_key_spki_der` is invalid/unverifiable or `lower(hex(computed_fp)) != public_key_fingerprint` → **roll back, remain blocked (`IDENTITY_RESOLUTION_REQUIRED` if already in journal), and require manual recovery.**
-   - Compare live security-relevant fields (`device_id`, `status`, `pairing_hash`, `computed_fp`) against the **UI-displayed record snapshot** confirmed by the user. If any field changed since displayed → **roll back without inserting/upgrading the journal, and request fresh explicit user confirmation.**
-   - Persist `op_type`, `revoked_reason` (for `REVOKE_PEER`), `state = 'PENDING_CLEANUP'`, `resolution_code = NULL`, `observed_pairing_hash = NULL`, AND all 5 verified `recovery_*` columns (`recovery_snapshot_version = 1`, `recovery_target_device_id`, `recovery_target_status`, `recovery_target_pairing_hash`, `recovery_target_spki_sha256 = computed_fp`) in **this same TX 1 transaction**! *(Never commit a retryable `FORGET_PEER`/`REVOKE_PEER` row without its complete verified snapshot.)*
-   - Check existing `pending_trust_ops` row: absent → `INSERT`; lower precedence (incl. `RESOLUTION_REQUIRED`/`IDENTITY_RESOLUTION_REQUIRED`) → `UPDATE` (`changes() == 1`); same `op_type` in `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS` → reuse idempotently (do **not** overwrite existing valid snapshot); same `op_type` in `IDENTITY_RESOLUTION_REQUIRED` on explicit fresh user retry → `UPDATE` to `PENDING_CLEANUP` with fresh verified snapshot (`changes() == 1`); higher precedence → roll back & return `OperationBlocked`. `COMMIT`.
-2. **For `CANCEL_PAIRING`:**
-   - Absent → `INSERT` (`state = 'PENDING_CLEANUP'`, `pairing_hash = <32 B attempt hash>`, `resolution_code = NULL`, `observed_pairing_hash = NULL`, all 5 `recovery_*` = `NULL`). Same `op_type` → reuse/preserve existing state. Higher precedence → roll back & return `OperationBlocked`. `COMMIT`.
+Requires **explicit user confirmation naming the saved device** (and displaying its fingerprint/status snapshot before opening the DB transaction).
 
-**TX 2 — Atomic Revalidated Execution + Journal Removal / Durable Marker (`BEGIN IMMEDIATE`, one per persisted `op_type`):**
+- **Inside one `IMMEDIATE` transaction (`beginTransactionNonExclusive()`):**
+  - Re-read target by `public_key_fingerprint`, verify canonical `device_id`, canonical NIST P-256 SPKI + recomputed `SHA-256(public_key_spki_der)`, and exact match against the user-confirmed UI snapshot.
+  - Guarded deletion for `ACTIVE` target only:
+    ```sql
+    DELETE FROM trusted_peers
+     WHERE public_key_fingerprint = ?1
+       AND device_id = ?2
+       AND pairing_hash = ?3
+       AND status = 'ACTIVE';
+    ```
+    Require **`changes() == 1`**, commit, and only then report success.
+- **Outcomes & rules:**
+  - **`PeerForgotten`:** Exact `ACTIVE` record deleted (`changes() == 1`) and committed. UI: *"On this phone, [device] was forgotten and removed."*
+  - **`TargetAlreadyAbsent`:** No row exists for `public_key_fingerprint`. *(Do **not** promise an idempotent `AlreadyCompleted` outcome — without a durable completion marker, absence is reported honestly as `TargetAlreadyAbsent`.)* UI: *"No saved record for [device] exists on this phone."*
+  - **`TargetIsRevoked`:** **Preserve `REVOKED` tombstones unconditionally.** Refuse deletion; leave row untouched. UI: *"On this phone, [device] is revoked. Revocation records cannot be removed with Forget."*
+  - **`TargetIsLegacyPending`:** Normal `FORGET_PEER` leaves legacy `PENDING` rows untouched. Removing a legacy `PENDING` row requires a separate explicit `deletePendingPeer` user confirmation (`DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND device_id = ?2 AND pairing_hash = ?3 AND status = 'PENDING'`, `changes() == 1`, verifying SPKI if valid or refusing silently if corrupt).
+  - **`ConfirmationStale`:** Live record changed since displayed in UI; roll back with zero mutation and request fresh explicit user confirmation.
+  - **`TargetIdentityInvalid`:** Target identity or SPKI is corrupt/inconsistent; leave unchanged, fail closed, return target-specific error, and **never silently delete an unverified identity** (see §6.6).
+  - **`DatabaseError`:** Full rollback; honest error; user may retry.
 
-| Persisted `op_type` | Precondition Check on `trusted_peers` & Durable Snapshot | Action Inside TX 2 (Atomic with Journal Update / `DELETE ... WHERE op_id = ?1 AND op_type = ?2`) | Missing / Non-Matching / Malformed / `REVOKED` Result |
+### 6.5 `REVOKE_PEER` (Explicit Single-Transaction Revocation)
+
+Requires **explicit user confirmation naming the device and a non-empty revocation reason**.
+
+- **Inside one `IMMEDIATE` transaction (`beginTransactionNonExclusive()`):**
+  - Re-read target by `public_key_fingerprint`, verify canonical `device_id`, canonical NIST P-256 SPKI + recomputed `SHA-256(public_key_spki_der)`, and exact match against the user-confirmed UI snapshot.
+  - Guarded update for `ACTIVE` or legacy `PENDING` target (retaining `pairing_hash`!):
+    ```sql
+    UPDATE trusted_peers
+       SET status = 'REVOKED',
+           revoked_at_epoch_ms = ?1,
+           revoked_reason = ?2,
+           capabilities_json = '{}'
+     WHERE public_key_fingerprint = ?3
+       AND device_id = ?4
+       AND pairing_hash = ?5
+       AND status != 'REVOKED';
+    ```
+    Require **`changes() == 1`**, commit, and only then report success.
+- **Outcomes & mandatory UI copy:**
+  - **`PeerRevoked`:** Target updated to `REVOKED`, capabilities cleared to `'{}'`, timestamp and reason persisted (`changes() == 1`), committed. UI: *"On this phone, [device] has been revoked and blocked."*
+  - **`AlreadyRevoked`:** Target is already `REVOKED` (with valid verified identity/SPKI); **preserve original `revoked_at_epoch_ms` and `revoked_reason`** unchanged. UI: *"On this phone, [device] was already revoked; the existing revocation record was preserved."*
+  - **`TargetAlreadyAbsent`:** No saved target exists. **Do NOT fabricate a tombstone and do NOT claim the device was revoked.** Mandatory UI copy:
+    > **`"The device was NOT revoked because no saved record exists on this phone. It may pair again."`**
+    *(Any permanent denylist for absent identities is a separate future design and is NOT added here.)*
+  - **`ConfirmationStale`:** Live record changed since displayed in UI; roll back with zero mutation and request fresh explicit user confirmation.
+  - **`TargetIdentityInvalid`:** Target identity or SPKI is corrupt/inconsistent; leave unchanged, fail closed, return target-specific error (see §6.6).
+  - **`DatabaseError`:** Full rollback; honest error; user may retry.
+
+### 6.6 Corrupt & Unrelated Records, Targeted Recovery Limitation & Crash Behavior
+
+- **Exact-target verification only (no full-table blocking scan):** Do **not** scan every saved peer and block an otherwise valid operation on Peer A merely because an unrelated Peer B has unreadable SPKI data. Verify **only** the exact selected target.
+- **Corrupt target handling:** Leave the corrupt record unchanged, fail closed, return target-specific **`TargetIdentityInvalid`**, and preserve all unrelated valid records and all `REVOKED` tombstones.
+- **Targeted recovery limitation (honest boundary):** **Never recommend clearing all application data as a shortcut.** If the database cannot safely identify the affected target (e.g., broken primary key, unreadable SPKI bytes, or corrupted row metadata), automated targeted recovery is **not** promised; dedicated manual diagnostics or targeted record-repair UX remains out of scope and tracked under `U-5`.
+- **Crash & SQLite recovery behavior:**
+
+| Crash / Failure Point | Guaranteed SQLite Outcome | User / App Behavior |
+| --- | --- | --- |
+| **Before transaction begins** | No database change | Uncommitted user action is **not** guaranteed to survive; user may need to retry. |
+| **During transaction, before commit** | Complete transaction rolls back | Zero partial mutation; peer record unchanged; honest error / retry on next run. |
+| **During commit** | SQLite WAL recovers to a complete pre-transaction **or** post-transaction state — **never** a partial mutation | App observes either the untouched prior record or the fully committed result. |
+| **After successful commit** | Operation is complete and durable | Survives process death and restart; `REVOKED` tombstones persist permanently. |
+
+- **Startup behavior:**
+  - Load and validate the trusted-device store metadata before enabling connections.
+  - **Do NOT automatically reconnect** simply because an `ACTIVE` record remains in `trusted_peers`.
+  - Every connection requires explicit user action (and full `RECONNECT-V2` verification, §7.3).
+  - This single-transaction design intentionally does **not** claim to preserve uncommitted user intent across crashes.
+
+### 6.7 Device-Specific Asymmetric Recovery (`CA-10`)
+
+| Situation | State on This Phone (`A`) | State on Other Phone (`B`) | Required User Guidance |
 | --- | --- | --- | --- |
-| **`CANCEL_PAIRING`** | Query by `public_key_fingerprint`; validate `journal.device_id == 'dev_' || journal.public_key_fingerprint` and (if row found) `trusted_peers.device_id == journal.device_id` **FIRST** (`CA-25`, `CA-26`) | If exact `public_key_fingerprint`, `device_id`, `pairing_hash`, AND `status = 'ACTIVE'` match → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row → **`AttemptRowRemoved`**. | **Identity mismatch (unexpected `device_id` on any found row incl. `ACTIVE`, or broken `dev_` invariant, `CA-25`, `CA-26`):** leave `trusted_peers` **untouched**, **do NOT delete journal row**, run `UPDATE pending_trust_ops SET state = 'IDENTITY_RESOLUTION_REQUIRED', resolution_code = NULL, observed_pairing_hash = NULL, recovery_snapshot_version = NULL, recovery_target_device_id = NULL, recovery_target_status = NULL, recovery_target_pairing_hash = NULL, recovery_target_spki_sha256 = NULL WHERE op_id = ?1 AND op_type = 'CANCEL_PAIRING' AND state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS')` (**`changes() == 1`**, else roll back!) → **`TargetIdentityMismatch`**. **Missing:** delete journal row → **`TargetAlreadyAbsent`**. **Matching identity + different `pairing_hash` (`ACTIVE`, `CA-22`):** leave `trusted_peers` untouched, retain journal via `UPDATE ... SET state = 'RESOLUTION_REQUIRED', resolution_code = 'DifferentPairingHashExists', observed_pairing_hash = ?1` (`changes() == 1`) → **`DifferentPairingHashExists`**. **`REVOKED`:** preserve tombstone, delete journal row → **`TargetIsRevoked`**. **`PENDING`:** leave row untouched, delete journal row → **`TargetIsLegacyPending`**. |
-| **`FORGET_PEER`** | Validate all 5 durable `recovery_*` snapshot columns (`version == 1`, non-NULL, valid enum/lengths, `lower(hex(spki_sha256)) == public_key_fingerprint`), `journal.device_id == 'dev_' || public_key_fingerprint`; read `trusted_peers` by `public_key_fingerprint`; recompute **`SHA-256(public_key_spki_der)`**; verify live `device_id`, `status`, `pairing_hash`, and recomputed SPKI digest **all match** the durable snapshot (`CA-27`) | If matched and `status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` (`changes() == 1`) + atomically delete journal row (clearing snapshot, `changes() == 1`). | **Missing target:** do **NOT** fabricate deletion; atomically delete journal row → **`TargetAlreadyAbsent`**. **Snapshot absent/malformed, SPKI verification fails, or target changed since TX 1 (`CA-27`):** leave `trusted_peers` **untouched**, **do NOT delete journal row**, atomically run `UPDATE ... SET state = 'IDENTITY_RESOLUTION_REQUIRED', resolution_code = NULL, observed_pairing_hash = NULL, recovery_snapshot_version = NULL, recovery_target_device_id = NULL, recovery_target_status = NULL, recovery_target_pairing_hash = NULL, recovery_target_spki_sha256 = NULL WHERE op_id = ?1 AND op_type = 'FORGET_PEER'` (**`changes() == 1`**, else roll back!) → **`TargetIdentityMismatch` / `RecoverySnapshotInvalid`**. **Matched `REVOKED` or legacy `PENDING`:** refuse delete (preserve tombstone/legacy), delete journal row → `OperationBlocked` (`TargetIsRevoked` / `TargetIsLegacyPending`). |
-| **`REVOKE_PEER`** | Same durable 5-column snapshot validation, canonical `journal.device_id` check, `trusted_peers` lookup, and recomputed **`SHA-256(public_key_spki_der)`** match (`CA-27`) | If matched and `status != 'REVOKED'` (`ACTIVE`/`PENDING`) → `UPDATE trusted_peers SET status = 'REVOKED', revoked_at_epoch_ms = ?1, revoked_reason = ?2, capabilities_json = '{}' WHERE public_key_fingerprint = ?3 AND device_id = ?4 AND pairing_hash = ?5 AND status != 'REVOKED'` (`changes() == 1`) + atomically delete journal row (clearing snapshot, `changes() == 1`). | **Missing target:** do **NOT** fabricate a tombstone; atomically delete journal row → **`TargetAlreadyAbsent`**. **Snapshot absent/malformed, SPKI verification fails, or target changed since TX 1 (`CA-27`):** leave `trusted_peers` **untouched**, **do NOT delete journal row**, atomically transition to `state = 'IDENTITY_RESOLUTION_REQUIRED'` clearing all 5 `recovery_*` columns (**`changes() == 1`**, else roll back!) → **`TargetIdentityMismatch` / `RecoverySnapshotInvalid`**. **Matched already `REVOKED` (idempotent):** preserve existing `revoked_at_epoch_ms` & `revoked_reason`, clear `capabilities_json` if non-empty, delete journal row (`changes() == 1`) → **`ConflictRevokedExists`**. |
-
-- **Legacy `PENDING` cleanup** (`deletePendingPeer`): explicit user confirmation (`DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'PENDING'`).
-- **Durable-first ordering (`CA-06`):** Close in-memory gate → `sessionGeneration++` → clear caps → reject new/stale ops → **TX 1 + TX 2 immediately (WITHOUT waiting indefinitely for in-flight work!)** → only *after* TX 2 commits, cancel/await remaining cancellable in-flight work (5 s bound) & disconnect transport. *(Irreversible OS/network side effects already dispatched cannot be undone.)*
-
-### 6.4 Distinct Cancellation States, Terminal Outcomes, Durable Resolution & Crash Matrix (`CA-01`, `CA-13`, `CA-17`, `CA-19`, `CA-22`, `CA-24`, `CA-25`, `CA-26`, `CA-27`, `CA-28`, `CA-29`)
-
-**4 explicit cancellation lifecycle states (NEVER show terminal success before TX 2 commits!):**
-1. **`CANCEL_REQUESTED_UI`:** User tapped Cancel; enqueued to actor, **not yet persisted**. UI: *"Cancelling pairing… do not close app yet."*
-2. **`CANCEL_PENDING_PERSISTENCE`:** Actor received Cancel, closed in-memory gate (`sessionGeneration++`, cleared caps, suppressed unsent `0x07`), **TX 1 not yet committed**. UI: *"Saving cancellation… do not close app yet."*
-3. **`CANCEL_DURABLY_ACCEPTED`:** **TX 1 committed** (`pending_trust_ops` row on disk). Crash-safe from here onward! UI: *"Removing saved pairing…"* (still **NOT** completed!).
-4. **`CANCEL_RESOLVED` (reflects exact TX 2 terminal DB outcome — `CA-19`, `CA-22`!):**
-
-| # | TX 2 Terminal Outcome (`CA-19`, `CA-22`) | `trusted_peers` / Journal Effect | Exact User-Visible Message & Reconnect Gate |
-| ---: | --- | --- | --- |
-| 1 | **`AttemptRowRemoved`** | Matching attempt row deleted (`changes() == 1`); journal deleted | *"On this phone, pairing was cancelled and [device] was removed."* (+ peer reminder if point 4/5: *"On the other phone, [this device] may still be saved — open the other phone and tap Forget [this device]."*). |
-| 2 | **`TargetAlreadyAbsent`** | None (no row existed); journal deleted | *"On this phone, pairing was cancelled. No saved record for [device] existed (already absent)."* *(Never claim removed by this operation!)* |
-| 3 | **`DifferentPairingHashExists`** | **`trusted_peers` untouched** (`ACTIVE` row preserved); **journal RETAINED** with `state = 'RESOLUTION_REQUIRED'`, `resolution_code = 'DifferentPairingHashExists'` (`IS NOT NULL`, `CA-24`), `observed_pairing_hash = <32 B snapshot>` (`CA-22`!) | **Durable block — survives restart! DO NOT say "removed" and do NOT auto-retry cancel!** Keep Nearby/Flow B/Flow C **blocked** until explicit Path A or Path B (validating complete identity tuple, `CA-25`): *"On this phone, the previous cancellation did not match the current saved record for [device], so the current record was NOT removed. Choose Forget [device] on this phone, or explicitly confirm Keep & Allow Reconnect."* |
-| 4 | **`TargetIsRevoked`** | **Untouched** (`REVOKED` tombstone, reason & timestamp preserved); journal deleted | *"On this phone, [device] is revoked. The revocation record was preserved."* |
-| 5 | **`TargetIsLegacyPending`** | **Untouched** (never deleted accidentally); journal deleted | *"On this phone, an older incomplete record for [device] was left unchanged. You can remove it manually in Saved Devices."* |
-| 6 | **`DatabaseError`** | Rolled back; journal row remains intact | Peer stays **fail-closed & blocked**: *"On this phone, cleanup could not be saved yet. [device] stays blocked until you tap Retry Cleanup on this phone."* |
-| 7 | **`TargetIdentityMismatch` / `ResolutionIdentityMismatch`** (`CA-25`, `CA-26`, `CA-28`) | **`trusted_peers` untouched**; **journal row RETAINED** and atomically updated to **`state = 'IDENTITY_RESOLUTION_REQUIRED'`** (`resolution_code = NULL`, `observed_pairing_hash = NULL`, `changes() == 1`; full rollback on failure) | **Durable non-retrying block — survives restarts with ZERO auto-retry!** Keep Nearby, Flow B, Flow C, and all peer capabilities **blocked**; **NO** Keep & Allow Reconnect option; never claim removed/cancelled: *"On this phone, the saved identity record for [device] is inconsistent with the pending operation. Reconnect is blocked — choose Forget [device] or Revoke [device] on this phone."* |
-| 8 | **`TargetIdentityConflict`** (`CA-29`) | **`trusted_peers` untouched**; **existing `IDENTITY_RESOLUTION_REQUIRED` journal row RETAINED** (not cleared) | **Manual recovery required — survives restarts!** Displayed when target lookup by fingerprint is empty but a conflicting/unverifiable row exists by canonical `device_id` or SPKI digest: *"A conflicting or unverifiable saved record still exists for [device]. The pending block was kept and no record was changed. Manual recovery is required."* |
-
-**Exact durable resolution paths for `state = 'RESOLUTION_REQUIRED'` (`CA-22`, `CA-24`, `CA-25` — explicit user action only):**
-- **Path A — Forget `[device]`:**
-  1. **TX 1 (`BEGIN IMMEDIATE`):** Upgrade the peer's `RESOLUTION_REQUIRED` `CANCEL_PAIRING` journal row in-place to `op_type = 'FORGET_PEER'`, `state = 'PENDING_CLEANUP'`, `resolution_code = NULL`, `observed_pairing_hash = NULL`. `COMMIT`.
-  2. **TX 2 (`BEGIN IMMEDIATE`):** Run normal `FORGET_PEER` TX 2 (deletes `ACTIVE` row if present + deletes journal row atomically). If the app crashes between TX 1 and TX 2, the Authoritative Startup Recovery Worker automatically finishes `FORGET_PEER`.
-- **Path B — Keep & Allow Reconnect (`CA-25` complete identity tuple + `CA-28` cryptographic SPKI verification):**
-  - Single atomic **`BEGIN IMMEDIATE`** transaction — **strict 10-step check** (never trust stored DB column equality alone, since `TrustedDeviceSchema.kt` has no SQL constraint binding `public_key_spki_der` to `public_key_fingerprint`):
-    1. Re-read the exact `pending_trust_ops` journal row by `op_id`.
-    2. Validate journal identity & state: `op_type = 'CANCEL_PAIRING'`, `state = 'RESOLUTION_REQUIRED'`, `resolution_code = 'DifferentPairingHashExists'` (`IS NOT NULL`), valid 32 B `observed_pairing_hash` (`IS NOT NULL` and `length = 32`), `public_key_fingerprint`, and canonical `journal.device_id == 'dev_' || journal.public_key_fingerprint`.
-    3. Re-read the `trusted_peers` row by `public_key_fingerprint`.
-    4. Validate `trusted_peers.device_id == journal.device_id` (exact canonical ID match).
-    5. Validate `trusted_peers.status = 'ACTIVE'`.
-    6. Parse and validate `trusted_peers.public_key_spki_der` as canonical NIST P-256 SPKI DER (§4.4; reject compressed/infinity/off-curve/RSA/P-384/Ed25519/malformed DER).
-    7. Recompute **`computed_fp = SHA-256(trusted_peers.public_key_spki_der)`** in application code.
-    8. Require **`lower(hex(computed_fp)) == public_key_fingerprint`** (matching both `trusted_peers` and `pending_trust_ops`).
-    9. Validate exact `trusted_peers.pairing_hash == observed_pairing_hash` (32 B byte-for-byte match). *(Checking SPKI steps 6–8 **before** step 9 ensures a corrupted SPKI never triggers a `ResolutionTargetChanged` snapshot refresh!)*
-    10. **Only if ALL checks succeed:** `DELETE FROM pending_trust_ops WHERE op_id = ?1 AND op_type = 'CANCEL_PAIRING' AND state = 'RESOLUTION_REQUIRED' AND resolution_code = 'DifferentPairingHashExists' AND public_key_fingerprint = ?2 AND device_id = ?3` (require **`changes() == 1`**), `COMMIT`, and unblock Flow C.
-  - **SPKI parse failure, digest mismatch, broken `dev_` invariant, missing target, or identity mismatch (steps 2–4 or 6–8 fail):** do **NOT** mutate `trusted_peers`, do **NOT** delete the journal marker, and atomically run:
-    `UPDATE pending_trust_ops SET state = 'IDENTITY_RESOLUTION_REQUIRED', resolution_code = NULL, observed_pairing_hash = NULL, recovery_snapshot_version = NULL, recovery_target_device_id = NULL, recovery_target_status = NULL, recovery_target_pairing_hash = NULL, recovery_target_spki_sha256 = NULL WHERE op_id = ?1 AND op_type = 'CANCEL_PAIRING' AND state = 'RESOLUTION_REQUIRED'` (**require `changes() == 1`**, else roll back completely!). Return **`ResolutionIdentityMismatch`** (fail closed). Do **NOT** permit Flow B, Flow C, or peer capabilities; Keep & Allow Reconnect is permanently withdrawn until explicitly resolved via Forget or Revoke below.
-  - **Checks 1–8 pass (`ACTIVE` + valid matching SPKI), but step 9 `pairing_hash != observed_pairing_hash`:** do **NOT** clear the marker! Update `observed_pairing_hash` only to the new 32 B snapshot inside the transaction (keeping `state = 'RESOLUTION_REQUIRED'`), `COMMIT`, and return **`ResolutionTargetChanged`** forcing a fresh explicit user confirmation.
-  - **Matching identity + `REVOKED` or `PENDING` (step 5 fails):** do **NOT** silently clear or allow reconnect; keep the marker blocked and return the matching status for explicit user review.
-  - **Repeated Path B tap after commit:** returns `AlreadyCompleted` (zero mutation).
-
-**Exact explicit recovery paths for `state = 'IDENTITY_RESOLUTION_REQUIRED'` (`CA-26`, `CA-27` — NO Keep & Allow Reconnect!):**
-- **Recovery Path A — Forget the inconsistent saved device:**
-  1. Display the current saved record (canonical fingerprint, stored `device_id`, `status`, and discrepancy) and require explicit user confirmation naming the affected saved device.
-  2. **TX 1 (`BEGIN IMMEDIATE`):** Follow §6.3 TX 1 — re-read `trusted_peers`, recompute `SHA-256(public_key_spki_der)`, verify match against displayed UI snapshot, and atomically persist `op_type = 'FORGET_PEER'`, `state = 'PENDING_CLEANUP'`, `resolution_code = NULL`, `observed_pairing_hash = NULL`, AND all 5 verified `recovery_*` snapshot columns (`changes() == 1`; reject `OperationBlocked` if already `REVOKE_PEER`; idempotent if already `FORGET_PEER` in `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS`). If stale or SPKI check fails, abort without upgrading and request fresh confirmation / manual recovery.
-  3. **TX 2 (`BEGIN IMMEDIATE`):** Validate all 5 durable snapshot columns, canonical `journal.device_id`, and live `trusted_peers` row including recomputed `SHA-256(public_key_spki_der)`.
-     - Exact match + `ACTIVE` → delete only that row (`changes() == 1`) + delete journal row clearing snapshot (`changes() == 1`). UI: *"On this phone, [device] was removed."*
-     - Target changed / snapshot invalid / SPKI fails → leave `trusted_peers` untouched, atomically return to `IDENTITY_RESOLUTION_REQUIRED` clearing all 5 `recovery_*` columns (`changes() == 1`), require renewed confirmation.
-     - Missing target (`CA-29` Case B): verify no conflict by canonical `device_id` or recomputed SPKI digest across candidate rows; if conflict-free, delete only that exact guarded journal row (`changes() == 1`) & commit → `TargetAlreadyAbsent` (no tombstone, never claim a record was deleted!). UI: *"No saved record for [device] existed; the pending recovery marker was cleared."* If any conflict/unverifiable row exists, retain `IDENTITY_RESOLUTION_REQUIRED` and return `TargetIdentityConflict`.
-     - Matched `REVOKED` / legacy `PENDING` → preserve tombstone / legacy row, delete journal row → `OperationBlocked` (`TargetIsRevoked` / `TargetIsLegacyPending`).
-- **Recovery Path B — Revoke the inconsistent saved device:**
-  1. Display the current saved record and discrepancy, and require explicit user confirmation naming the affected saved device and revocation reason.
-  2. **TX 1 (`BEGIN IMMEDIATE`):** Follow §6.3 TX 1 — re-read `trusted_peers`, recompute `SHA-256(public_key_spki_der)`, verify match against displayed UI snapshot, and atomically persist `op_type = 'REVOKE_PEER'`, `revoked_reason = ?reason`, `state = 'PENDING_CLEANUP'`, `resolution_code = NULL`, `observed_pairing_hash = NULL`, AND all 5 verified `recovery_*` snapshot columns (`changes() == 1`; idempotent if already `REVOKE_PEER` in `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS`). If stale or SPKI check fails, abort and request fresh confirmation / manual recovery.
-  3. **TX 2 (`BEGIN IMMEDIATE`):** Validate all 5 durable snapshot columns, canonical `journal.device_id`, and live `trusted_peers` row including recomputed `SHA-256(public_key_spki_der)`.
-     - Exact match + `ACTIVE`/`PENDING` → write `status = 'REVOKED'`, `revoked_at_epoch_ms`, `revoked_reason`, `capabilities_json = '{}'` (`changes() == 1`) + delete journal row clearing snapshot (`changes() == 1`). UI: *"On this phone, [device] has been revoked and blocked."*
-     - Exact match + already `REVOKED` (idempotent) → preserve existing `revoked_at_epoch_ms` & `revoked_reason`, clear `capabilities_json` if non-empty, delete journal row (`changes() == 1`) → `ConflictRevokedExists`. UI: *"On this phone, [device] was already revoked; the existing revocation record was preserved."*
-     - Target changed / snapshot invalid / SPKI fails → leave `trusted_peers` untouched, atomically return to `IDENTITY_RESOLUTION_REQUIRED` clearing all 5 `recovery_*` columns (`changes() == 1`), remain blocked, require manual / renewed recovery.
-     - Missing target (`CA-29` Case B): verify no conflict by canonical `device_id` or recomputed SPKI digest across candidate rows; if conflict-free, delete only that exact guarded journal row (`changes() == 1`) & commit → `TargetAlreadyAbsent` (no tombstone fabricated!). UI: *"No saved record for [device] existed; the pending recovery marker was cleared."* If any conflict/unverifiable row exists, retain `IDENTITY_RESOLUTION_REQUIRED` and return `TargetIdentityConflict`.
-- **Forbidden while `IDENTITY_RESOLUTION_REQUIRED`:** **NO** Keep & Allow Reconnect path, **NO** automatic retry, **NO** silent identity repair, **NO** Flow B/Flow C/capabilities. *(A separate identity-repair flow may be proposed only later if it cryptographically verifies stored public-key material against `public_key_fingerprint` and safely re-establishes the exact `device_id`.)*
-
-| Crash Boundary | Persisted State on Disk | Behavior on Next Startup (`CA-17`, `CA-22`, `CA-23`, `CA-26`) |
-| --- | --- | --- |
-| After UI tap, before actor accepts (State 1) | `ACTIVE` row (if already committed), **no journal row** | Unavoidable crash limitation: peer appears `ACTIVE`; **no** false cancel claim; user must tap Forget/Revoke again. |
-| After actor accepts, before TX 1 commits (State 2) | `ACTIVE` row (if already committed), **no journal row** | Same unavoidable limitation (in-memory gate lost on process death); user must tap Forget/Revoke again. |
-| After TX 1 commits, before TX 2 starts (State 3) | `ACTIVE` row + `pending_trust_ops` (`PENDING_CLEANUP`) | Startup gate fails closed, blocks Flow B/C, **Authoritative Startup Recovery Worker** executes TX 2. |
-| During TX 2 (uncommitted) | SQLite rolls back TX 2 → `ACTIVE` row + `pending_trust_ops` remain | Same fail-closed startup recovery executing TX 2. |
-| Immediately after `DifferentPairingHashExists` commits (`CA-22`) | Different-hash `ACTIVE` row + `pending_trust_ops` (`RESOLUTION_REQUIRED`, `DifferentPairingHashExists`, `observed_pairing_hash`) | Startup gate keeps Nearby/Flow B/Flow C **blocked**, does **NOT** auto-retry cancel, re-displays blocking Path A / Path B prompt. |
-| After Path A Forget TX 1 commits, before TX 2 commits (`CA-22`) | `ACTIVE` row + `pending_trust_ops` (`FORGET_PEER`, `PENDING_CLEANUP`, `resolution_code = NULL`) | Startup gate fails closed and **Authoritative Startup Recovery Worker** finishes `FORGET_PEER`. |
-| During Path B Keep transaction (uncommitted) (`CA-22`) | Different-hash `ACTIVE` row + `pending_trust_ops` (`RESOLUTION_REQUIRED`) | Rolled back; stays blocked with Path A / Path B prompt. |
-| During `IDENTITY_RESOLUTION_REQUIRED` transition (DB fail / `changes() != 1`) (`CA-26`) | Full TX 2 rollback; prior row remains | Fail closed; no successful cancel reported; error surfaced for recovery. |
-| Immediately after `TargetIdentityMismatch` / `ResolutionIdentityMismatch` commits (incl. Path B SPKI failure, `CA-25`, `CA-26`, `CA-28`) | Unchanged `trusted_peers` row + `pending_trust_ops` (`IDENTITY_RESOLUTION_REQUIRED`, `resolution_code = NULL`, `observed_pairing_hash = NULL`, `recovery_*` `NULL`) | **Zero automatic retry across repeated restarts!** Nearby/Flow B/Flow C/caps stay **blocked**; shows Forget / Revoke recovery prompt only (NO Keep & Allow Reconnect). |
-| After `CA-29` Case B orphan cleanup DB fail (uncommitted) | Prior `IDENTITY_RESOLUTION_REQUIRED` journal row retained | Full rollback; peer stays blocked; repeated recovery tap retries safely (idempotent). |
-| After `CA-29` Case B conflict-free `TargetAlreadyAbsent` commits | No matching/conflicting `trusted_peers` row; **journal row deleted** | Resolved cleanly without tombstone or false delete claim; repeated tap returns `AlreadyCompleted`. |
-| After `CA-29` `TargetIdentityConflict` | Conflicting/unverifiable `trusted_peers` row untouched + **`IDENTITY_RESOLUTION_REQUIRED` retained** | Stays blocked indefinitely; manual recovery required; zero auto-clear or mutation. |
-| Before Forget/Revoke TX 1 commits (incl. stale UI / failed SPKI check, `CA-26`, `CA-27`) | Unchanged `trusted_peers` row + `IDENTITY_RESOLUTION_REQUIRED` row (`recovery_*` all `NULL`) | Stays durably blocked with Forget / Revoke prompt; zero retryable op or snapshot persisted. |
-| After Forget/Revoke TX 1 commits, before TX 2 starts (`CA-26`, `CA-27`) | `pending_trust_ops` (`FORGET_PEER`/`REVOKE_PEER`, `PENDING_CLEANUP`, **complete 5-column `recovery_*` snapshot**) | Authoritative Startup Recovery Worker reads durable snapshot, re-checks `SHA-256(public_key_spki_der)` & live fields inside TX 2; completes Forget/Revoke iff matched, else returns to `IDENTITY_RESOLUTION_REQUIRED` clearing snapshot. |
-| During TX 2, after snapshot validation, before target mutation (`CA-27`) | Uncommitted TX 2 → SQLite rolls back; row + 5-column snapshot remain intact | Same safe startup recovery re-validating durable snapshot inside TX 2. |
-| During TX 2, after target mutation, before journal deletion (`CA-27`) | Uncommitted TX 2 → SQLite rolls back **both** target mutation and journal row! | Atomic TX 2 guarantees neither commits without the other; startup recovery re-validates durable snapshot cleanly. |
-| Missing/malformed snapshot encountered at startup (`CA-27`) | Unchanged `trusted_peers` row; worker transitions journal to `IDENTITY_RESOLUTION_REQUIRED` (`recovery_*` cleared) | Never deletes/revokes or reconstructs confirmation from live DB values; stays blocked for explicit user resolution. |
-| After Path B Keep commits (`CA-22`, `CA-25`) | Different-hash `ACTIVE` row, **no journal row** | Flow C allowed again; repeated Path B tap returns `AlreadyCompleted`. |
-| After TX 2 commits, before user confirmation (State 4) | Target change committed, **no journal row** | Durable cancel/Forget/Revoke **survived restart**; Flow C rejects (`0x06(0x0004)`). |
-
-### 6.5 Device-Specific Asymmetric Recovery (`CA-10`, `CA-13`, `CA-17`)
-
-All 4 rows from Rev 3.3.4 preserved (`A forgot B`, `A cancelled pt 4/5 & B committed`, `A crashed w/ pending_trust_ops row`, `B is REVOKED on A`) with explicit `"On this phone (A)..."` / `"On the other phone (B)..."` wording.
+| **`A` forgot `B`** | `B` deleted locally | `A` may still be saved as `ACTIVE` | *"On this phone (`A`), `B` was removed. On the other phone (`B`), open Saved Devices and tap Forget `A`."* |
+| **`A` cancelled post-consent & `B` committed** | `B` deleted locally (or absent) | `A` saved as `ACTIVE` | Same explicit device-specific Forget reminder; `B` rejects reconnect (`0x06(0x0004)`). |
+| **`A` crashed before Cancel/Forget/Revoke committed** | Prior record still on disk (uncommitted action lost) | Unchanged | *"If the app closed before completing, open Saved Devices on this phone and repeat Cancel/Forget/Revoke."* |
+| **`B` is `REVOKED` on `A`** | `REVOKED` tombstone preserved | `A` may still appear `ACTIVE` | `A` rejects reconnect; user must open `B` and Forget `A` if desired. |
 
 ---
 
@@ -596,9 +472,9 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 | # | Scenario | Finding | Layer |
 | ---: | --- | --- | --- |
 | 1–5 | No persisted `PENDING`; 3-gate SAS (`CA-09`); `insertActivePeer` conflicts & rollback (no `0x07`); `forgetActivePeer` (`ACTIVE` only) | **F-02 / F-03 / CA-09 / CHT-08 / CHT-12** | JVM + Emulator |
-| 6 | **Cancel, durable resolution, identity-tuple, SPKI & orphan-journal matrix (`CA-01`, `CA-17`, `CA-19`, `CA-22`, `CA-25`, `CA-26`, `CA-27`, `CA-28`, `CA-29`):** all 6 points + `Cancel` vs. `0x07` race + no false success UI before TX 2 commits + no Flow C after `AttemptRowRemoved`; **distinct outcomes:** `AttemptRowRemoved`, `DifferentPairingHashExists` (`RESOLUTION_REQUIRED`), `TargetAlreadyAbsent`, `TargetIsRevoked`, `TargetIsLegacyPending`, `DatabaseError`, `TargetIdentityConflict`; **durable `IDENTITY_RESOLUTION_REQUIRED` (`CA-26`):** `TargetIdentityMismatch` atomic transition, DB rollback, crash/restart no auto-retry, Flow C blocked across repeated restarts, NO Keep & Allow Reconnect; **recovery snapshot (`CA-27`):** TX 1 stores 5-column snapshot, stale UI aborts, SPKI failure blocks, crash post-TX 1 + startup Forget/Revoke finish, target change post-TX 1 rejected, missing/malformed snapshot rejected, snapshot cleared at terminal commit, TX 2 rollback, idempotent retries, NO unconfirmed delete/revoke; **Path B SPKI verification (`CA-22`, `CA-25`, `CA-28`):** matching SPKI digest permits Path B iff all checks pass; SPKI digest mismatch blocks Path B; invalid SPKI encoding blocks Path B; changed SPKI bytes after UI display detected inside TX; marker remains durable (`IDENTITY_RESOLUTION_REQUIRED`) after SPKI failure; no Flow C while unresolved; repeated Keep returns `AlreadyCompleted`; `ResolutionTargetChanged` only after SPKI passes; **orphan-journal recovery (`CA-29`):** fresh Forget / Revoke w/ no target row (`TargetAlreadyAbsent`, no journal/tombstone); existing `IDENTITY_RESOLUTION_REQUIRED` w/ no target row & no conflict by fp/`device_id`/SPKI deletes guarded journal row (`changes() == 1`, commits before reporting); conflicting row despite empty fp lookup (`TargetIdentityConflict`, journal retained); SPKI fingerprint conflict (`TargetIdentityConflict`); exact `op_id`+`op_type` predicate; DB failure preserves prior durable state; repeated recovery taps idempotent; no unrelated peer or tombstone deleted | **CA-01 / CA-10 / CA-17 / CA-19 / CA-22 / CA-25 / CA-26 / CA-27 / CA-28 / CA-29** | JVM + Emulator |
-| 7 | **Journal schema NULL-semantics, snapshot constraints, crash, precedence & bidirectional worker matrix (`CA-13`, `CA-17`, `CA-20`, `CA-23`, `CA-24`, `CA-26`, `CA-27`):** **SQLite `CHECK` NULL-semantics tests (`CA-24`, `CA-26`, `CA-27`, PLANNED):** `RESOLUTION_REQUIRED` + `NULL`/unsupported `resolution_code` or `NULL`/31/33 B `observed_pairing_hash` rejected; non-`RESOLUTION_REQUIRED` + non-`NULL` `resolution_code`/`observed_pairing_hash` rejected; retryable `FORGET_PEER`/`REVOKE_PEER` missing any of the 5 `recovery_*` columns, wrong `version`, invalid `status`, wrong 31/33 B hash/digest, or mismatched `lower(hex(recovery_target_spki_sha256)) != public_key_fingerprint` rejected; `CANCEL_PAIRING`/`RESOLUTION_REQUIRED`/`IDENTITY_RESOLUTION_REQUIRED` + non-`NULL` `recovery_*` rejected; valid `RESOLUTION_REQUIRED`, `IDENTITY_RESOLUTION_REQUIRED`, `CANCEL_PAIRING`, and snapshot-bearing `FORGET_PEER`/`REVOKE_PEER` rows accepted; **all 16 crash/block boundaries**; precedence upgrades (`CANCEL→FORGET/REVOKE`, `FORGET→REVOKE`); lower-priority rejected; duplicate same-op; **stale lower-priority worker (`SupersededByHigherPriorityOp`)**; **reverse mismatch (`ExpectedOperationNotPersisted`)**; `ResolutionRequired`/`IdentityResolutionRequired`; **Authoritative Startup Recovery Worker** selects **only** `PENDING_CLEANUP`/`CLEANUP_IN_PROGRESS` and refuses destructive Forget/Revoke without valid matching snapshot | **CA-13 / CA-17 / CA-20 / CA-23 / CA-24 / CA-26 / CA-27 / U-5** | JVM + Emulator |
-| 8 | **Durable-first Forget/Revoke (`CA-06`):** hung in-flight op doesn't block DB; DB fail stays fail-closed; repeated calls; irreversible send caveat | **CA-06 / CHT-07** | JVM + Emulator |
+| 6 | **Single-transaction `CANCEL_PAIRING`, `FORGET_PEER` & `REVOKE_PEER` matrix (`CA-01`, `CA-06`, `CA-19`, `CA-28`, `CA-29`):** Cancel with matching `pairing_hash` (`AttemptRowRemoved`); Cancel with mismatched `pairing_hash` (`PairingAttemptMismatch`, row untouched, no auto-reconnect); Cancel with absent target (`TargetAlreadyAbsent`); Forget with valid confirmation (`PeerForgotten`, `ACTIVE` only); Forget with absent target (`TargetAlreadyAbsent`, no false `AlreadyCompleted`); Forget preserves `REVOKED` & leaves legacy `PENDING` untouched; Revoke `ACTIVE` target (`PeerRevoked`, caps cleared, `pairing_hash` retained); Revoke already-`REVOKED` target (`AlreadyRevoked`, original timestamp & reason preserved); Revoke absent target returns `TargetAlreadyAbsent` with exact truthful UI copy (*"NOT revoked because no saved record exists on this phone. It may pair again."* — no fabricated tombstone); repeated absent-target requests | **CA-01 / CA-06 / CA-10 / CA-19 / U-5** | JVM + Emulator |
+| 7 | **Cryptographic SPKI, concurrency, corruption & crash matrix:** SPKI parse failure (`TargetIdentityInvalid`); SPKI fingerprint mismatch (`TargetIdentityInvalid`); `device_id` mismatch (`TargetIdentityInvalid`); stale UI confirmation (`ConfirmationStale`, zero mutation); DB exception before commit (full rollback); process crash before commit (no change, user retries); process restart after successful commit (durable, `REVOKED` persists); concurrent Cancel / Forget / Revoke serialization; SQLite busy / competing writer handling (`beginTransactionNonExclusive()` / `IMMEDIATE`); unrelated corrupt peer does **not** block a valid operation on another peer; corrupt target fails closed & stays unchanged; `REVOKED` tombstones survive unrelated operations; **no automatic reconnect before explicit user action** | **CA-06 / CA-28 / CA-29 / U-5** | JVM + Emulator |
+| 8 | **Gate-before-DB ordering (`CA-06`, `CHT-07`):** closing in-memory gate + `sessionGeneration++` + hung in-flight network op does not block atomic DB commit; DB fail stays fail-closed; irreversible send caveat | **CA-06 / CHT-07** | JVM + Emulator |
 | 9–10 | All 3 valid + 11 invalid `cap_list` vectors + all transcript vectors (incl. `SCHANNEL_LABEL`, `0x07`, **`CA-15` `FLOW_B_ADV` / `0x04` v2 / `0x05` v2**, **`RECONNECT-V2` `0x12`/`R_v2`/`0x13`/`0x14`**) | **CHT-09 / CA-07 / CA-11 / CA-15** | Shared KT/.NET |
 | 11 | **Flow B `flow_b_rendezvous_token` (`CA-15`):** missing/wrong-length token in `0x04` rejected (`0x06(0x0003)`); tampered token breaks `0x04`/`0x05` sigs; non-exact `LKB1:` ignored; erased on completion/failure/cancel/30 s expiry; copied `LKB1:` fails `0x12` with zero Initiator leak | **CA-15 / CA-11** | JVM |
 | 12 | **Responder privacy (`CA-16`):** Ready-to-Receive displays privacy warning, auto-stops after 60 s or 3 failed unauth attempts, 4-digit hint does not authenticate | **CA-16 / F-08** | JVM |
@@ -622,7 +498,7 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 - **`U-2`:** Direct `HMAC-SHA-256(qr_secret, qr_tag_input)` vs. `HKDF-SHA-256` derived subkey.
 - **`U-3`:** 3-gate **80-bit SAS** UX & `CA-09` copied-QR copy.
 - **`U-4`:** Low-S ECDSA normalization policy.
-- **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, durable-first `forgetActivePeer`/`revokePeer`, attempt-scoped cancel cleanup & **`CA-19` distinct terminal outcomes (incl. `TargetIdentityMismatch`/`ResolutionIdentityMismatch`/`TargetIdentityConflict` `CA-25`–`CA-29`)**, **proposed Schema v2 `pending_trust_ops` journal (`UNIQUE(public_key_fingerprint)`, `CA-24` explicit `IS NOT NULL` `resolution_code` `CHECK`, `RESOLUTION_REQUIRED` + Path A/Path B w/ 10-step canonical SPKI SHA-256 verification `CA-22`/`CA-25`/`CA-28`, dedicated non-retrying `IDENTITY_RESOLUTION_REQUIRED` + explicit Forget/Revoke recovery only `CA-26`, 5-column durable user-confirmed recovery snapshot w/ SPKI SHA-256 verification `CA-27`, `CA-29` Case A vs. Case B orphan-journal guarded cleanup, TX 1/TX 2, `CA-20`/`CA-23` bidirectional TX 2 revalidation incl. `ExpectedOperationNotPersisted`/`IdentityResolutionRequired` & separate Authoritative Startup Recovery Worker)**, **`0x04`/`0x05` v2 `flow_b_rendezvous_token` (`CA-15`)**, optional future pairwise `lookup_secret` (`CA-16`), `0x07`, actor drain/precedence, and legacy `PENDING` discard UX.
+- **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, the three independent single-transaction `IMMEDIATE` (`beginTransactionNonExclusive()`) operations (**`CANCEL_PAIRING`**, **`FORGET_PEER`**, **`REVOKE_PEER`**) directly on existing Schema v1 `trusted_peers`, cryptographic canonical SPKI + `SHA-256` verification inside each transaction, honest outcome wording (incl. `PairingAttemptMismatch`, `TargetAlreadyAbsent` w/ absent-Revoke UI, `AlreadyRevoked`, `ConfirmationStale`, `TargetIdentityInvalid`), targeted corrupt-record recovery limitation (never clear all app data), optional future absent-identity denylist, **`0x04`/`0x05` v2 `flow_b_rendezvous_token` (`CA-15`)**, optional future pairwise `lookup_secret` (`CA-16`), `0x07`, actor drain/precedence, and legacy `PENDING` discard UX.
 - **`U-6`:** Ratify §9.1 rate limits (incl. Flow C *Ready to Receive* 3-fail auto-stop, `CA-16`), cooldowns, valid-`qr_tag`/invalid-sig policy (`CHT-13`), residual copied-QR risk (`CA-09`), and revoked-peer temp-session policy.
 - **`U-7`:** Ratify device identity key auth policy (`setUserAuthenticationRequired(false)` + separate auth/keys for high-risk actions).
 - **`U-8`:** Offline QR library (`CameraX + zxing-core` vs. alt), `CAMERA` timing, `String` exposure handling.
@@ -645,4 +521,7 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 | Revision 3.3.8 (Task 3.3G.3.8) | 2026-12-30 | Antigravity | Applied `CA-24`–`CA-25` (`TargetIdentityMismatch` retry-loop gap resolved by `CA-26`). |
 | Revision 3.3.9 (Task 3.3G.3.9) | 2026-12-30 | Antigravity | Applied `CA-26` (durable recovery snapshot persisted across TX 1→TX 2 crashes added by `CA-27`). |
 | Revision 3.3.10 (Task 3.3G.3.10) | 2026-12-30 | Antigravity | Applied `CA-27` (Path B SPKI check added by `CA-28`; orphan-journal missing-target cleanup added by `CA-29`). |
-| **Revision 3.3.11 (Task 3.3G.3.11)** | **2026-12-30** | **Antigravity** | **Applied `CA-28`–`CA-29`:** added strict 10-step Path B `BEGIN IMMEDIATE` validation parsing canonical P-256 `trusted_peers.public_key_spki_der` and verifying `lower(hex(SHA-256(public_key_spki_der))) == public_key_fingerprint` **before** `ResolutionTargetChanged` snapshot refresh or marker deletion, escalating atomically to `IDENTITY_RESOLUTION_REQUIRED` (`changes() == 1`, rollback on failure) on any SPKI/digest/identity failure (`CA-28`); split missing-target recovery into **Case A** (fresh request, no journal/tombstone created) and **Case B** (existing `IDENTITY_RESOLUTION_REQUIRED` row, conflict checks by fingerprint, canonical `device_id`, and recomputed SPKI digest; guarded `DELETE` `changes() == 1` only when conflict-free, else `TargetIdentityConflict` retaining block) (`CA-29`). Expanded crash matrix to 19 boundaries; preserved `CA-20`–`CA-27`. **Status remains `PROPOSED — NOT YET SECURITY-APPROVED`; `F-08`, `U-1`, `U-5`, `U-9`, and `U-10` remain open.** |
+| Revision 3.3.11 (Task 3.3G.3.11) | 2026-12-30 | Antigravity | Applied `CA-28`–`CA-29` (journal-specific Path B & orphan-journal cleanup superseded in Rev 3.3.12; SPKI verification & missing-target rules preserved). |
+| **Revision 3.3.12 (Task 3.3G.3.12)** | **2026-12-30** | **Antigravity** | **Final Design Simplification:** removed the proposed Schema v2 journal architecture and all dependent snapshot, TX 1/TX 2, startup recovery worker, precedence, resolution-state, Path A/Path B, and orphan-cleanup machinery. Replaced with three independent single-transaction `BEGIN IMMEDIATE` (`SQLiteDatabase.beginTransactionNonExclusive()`) operations (**`CANCEL_PAIRING`**, **`FORGET_PEER`**, **`REVOKE_PEER`**) directly on existing Schema v1 `trusted_peers` with in-transaction canonical NIST P-256 SPKI + `SHA-256` verification, exact-target checks (no full-table scan blocking unrelated valid peers), honest crash/retry limitations, and truthful UI copy (incl. absent `REVOKE_PEER` message). Preserved `TrustedDeviceStore` v1, all non-journal findings, and all open blockers (`F-08`, `U-1`, `U-5`, `U-9`, `U-10`). **Final documentation freeze — status remains `PROPOSED — NOT YET SECURITY-APPROVED`.** |
+
+> **Final Documentation Freeze (Revision 3.3.12):** This is the final planned consolidation before independent review by ChatGPT and Claude Account 1. Do not create routine micro-revisions or reintroduce unnecessary defensive journal machinery. Any remaining unresolved security concern is tracked under the open blockers above; no implementation is authorized.
