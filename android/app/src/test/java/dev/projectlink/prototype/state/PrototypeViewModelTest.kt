@@ -839,6 +839,226 @@ class PrototypeViewModelTest {
         assertEquals(1, store.closeCalls)
     }
 
+    @Test
+    fun payloadFailureFollowedByDisconnect_clearsBannerAndPreservesLog() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        connectPeer(transport, vm, peerId = "ep-pf", displayName = "LINK-Temp-PF", token = "4141")
+        vm.sendPing()
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPingSequence)
+
+        transport.emit(
+            TransportEvent.PayloadTransferProgress(
+                peerId = "ep-pf",
+                payloadId = 18L,
+                bytesTransferred = 0L,
+                totalBytes = 48L,
+                status = TransferStatus.FAILURE,
+            )
+        )
+        runCurrent()
+        assertEquals("Payload transfer failure.", vm.uiState.value.errorMessage)
+        assertTrue(
+            vm.uiState.value.sessionLog.any { it.isError && it.message == "Payload #18 failure." }
+        )
+
+        transport.emit(TransportEvent.Disconnected("ep-pf", "Peer disconnected or left range."))
+        runCurrent()
+
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertNull(vm.uiState.value.errorMessage)
+        assertEquals("Peer disconnected or left range.", vm.uiState.value.statusMessage)
+        assertEquals(0L, vm.uiState.value.lastPingSequence)
+        assertNull(vm.uiState.value.lastPongSequence)
+        assertTrue(
+            vm.uiState.value.sessionLog.any { it.isError && it.message == "Payload #18 failure." }
+        )
+        assertFalse(
+            vm.uiState.value.sessionLog.any { !it.isError && it.message.contains("Payload #18") }
+        )
+    }
+
+    @Test
+    fun payloadCanceledFollowedByDisconnect_clearsBannerAndPreservesLog() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        connectPeer(transport, vm, peerId = "ep-pc", displayName = "LINK-Temp-PC", token = "4242")
+        vm.sendPing()
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.PayloadTransferProgress(
+                peerId = "ep-pc",
+                payloadId = 22L,
+                bytesTransferred = 12L,
+                totalBytes = 48L,
+                status = TransferStatus.CANCELED,
+            )
+        )
+        runCurrent()
+        assertEquals("Payload transfer canceled.", vm.uiState.value.errorMessage)
+
+        transport.emit(TransportEvent.Disconnected("ep-pc", "Peer disconnected or left range."))
+        runCurrent()
+
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertNull(vm.uiState.value.errorMessage)
+        assertEquals("Peer disconnected or left range.", vm.uiState.value.statusMessage)
+        assertTrue(
+            vm.uiState.value.sessionLog.any { it.isError && it.message == "Payload #22 canceled." }
+        )
+    }
+
+    @Test
+    fun normalDisconnectWithoutError_showsDisconnectedStatusAndNoError() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        connectPeer(transport, vm, peerId = "ep-ok", displayName = "LINK-Temp-OK", token = "4343")
+        vm.sendPing()
+        runCurrent()
+        val sent = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        fakeClock += 15L
+        transport.emit(
+            TransportEvent.BytesReceived(
+                peerId = "ep-ok",
+                payloadId = 1L,
+                bytes = PingPongProtocol.encode(
+                    PrototypeMessage.Pong(sent.sessionId, sent.sequence, sent.sentAtEpochMs, fakeClock)
+                ),
+            )
+        )
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPongSequence)
+        assertNull(vm.uiState.value.errorMessage)
+
+        transport.emit(TransportEvent.Disconnected("ep-ok", "Peer disconnected or left range."))
+        runCurrent()
+
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertNull(vm.uiState.value.errorMessage)
+        assertEquals("Peer disconnected or left range.", vm.uiState.value.statusMessage)
+        assertEquals(0L, vm.uiState.value.lastPingSequence)
+        assertNull(vm.uiState.value.lastPongSequence)
+    }
+
+    @Test
+    fun freshSessionAfterPayloadFailureAndDisconnect_exchangesPingPongCleanly() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        // Session 1 ends after a payload failure.
+        connectPeer(transport, vm, peerId = "ep-re", displayName = "LINK-Temp-RE", token = "4444")
+        vm.sendPing()
+        runCurrent()
+        transport.emit(
+            TransportEvent.PayloadTransferProgress(
+                peerId = "ep-re",
+                payloadId = 30L,
+                bytesTransferred = 0L,
+                totalBytes = 48L,
+                status = TransferStatus.FAILURE,
+            )
+        )
+        runCurrent()
+        transport.emit(TransportEvent.Disconnected("ep-re", "Peer disconnected or left range."))
+        runCurrent()
+        assertNull(vm.uiState.value.errorMessage)
+
+        // Session 2 connects fresh and completes PING #1 / PONG #1.
+        connectPeer(transport, vm, peerId = "ep-re", displayName = "LINK-Temp-RE", token = "4545")
+        assertNull(vm.uiState.value.errorMessage)
+        vm.sendPing()
+        runCurrent()
+        val ping2 = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        assertEquals(1L, ping2.sequence)
+        fakeClock += 25L
+        transport.emit(
+            TransportEvent.BytesReceived(
+                peerId = "ep-re",
+                payloadId = 31L,
+                bytes = PingPongProtocol.encode(
+                    PrototypeMessage.Pong(ping2.sessionId, ping2.sequence, ping2.sentAtEpochMs, fakeClock)
+                ),
+            )
+        )
+        runCurrent()
+        assertEquals(1L, vm.uiState.value.lastPongSequence)
+        assertEquals(25L, vm.uiState.value.lastPongRoundTripMs)
+        assertNull(vm.uiState.value.errorMessage)
+        assertTrue(
+            vm.uiState.value.sessionLog.any { it.isError && it.message == "Payload #30 failure." }
+        )
+    }
+
+    @Test
+    fun unrelatedImportantError_isNotClearedByDisconnect() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val vm = createViewModel(transport)
+        runCurrent()
+
+        connectPeer(transport, vm, peerId = "ep-imp", displayName = "LINK-Temp-IMP", token = "4646")
+        transport.emit(
+            TransportEvent.PayloadTransferProgress(
+                peerId = "ep-imp",
+                payloadId = 40L,
+                bytesTransferred = 0L,
+                totalBytes = 48L,
+                status = TransferStatus.FAILURE,
+            )
+        )
+        runCurrent()
+        assertEquals("Payload transfer failure.", vm.uiState.value.errorMessage)
+
+        transport.emit(TransportEvent.ErrorOccurred("Nearby service error."))
+        runCurrent()
+        assertEquals("Nearby service error.", vm.uiState.value.errorMessage)
+
+        transport.emit(TransportEvent.Disconnected("ep-imp", "Peer disconnected or left range."))
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertEquals("Nearby service error.", vm.uiState.value.errorMessage)
+
+        // Same preservation guarantee for PermissionStatus.Denied.
+        connectPeer(transport, vm, peerId = "ep-perm", displayName = "LINK-Temp-PRM", token = "4747")
+        vm.updatePermissionStatus(PermissionStatus.Denied("Nearby permission missing."))
+        runCurrent()
+        transport.emit(TransportEvent.Disconnected("ep-perm", "Peer disconnected or left range."))
+        runCurrent()
+        assertEquals("Nearby permission missing.", vm.uiState.value.errorMessage)
+    }
+
+    private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
+        transport: FakeTransport,
+        vm: PrototypeViewModel,
+        peerId: String,
+        displayName: String,
+        token: String,
+    ) {
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication(peerId, displayName, token, isIncoming = false)
+            )
+        )
+        runCurrent()
+        vm.acceptPendingAuthentication()
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer(peerId, displayName)))
+        runCurrent()
+        assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
+    }
+
     private class FakeTransport(
         private val availability: TransportAvailability = TransportAvailability.Available,
         var throwOnAvailability: Boolean = false,

@@ -55,6 +55,7 @@ class PrototypeViewModel(
     private var activeSessionId: String? = null
     private var nextPingSequence: Long = 1L
     private val pendingPings = mutableMapOf<Long, PendingPing>()
+    private var activeSessionErrorMessage: String? = null
 
     init {
         viewModelScope.launch {
@@ -81,6 +82,9 @@ class PrototypeViewModel(
     fun refreshAvailability() {
         val availability = safeCheckAvailability()
         _uiState.update { state ->
+            if (availability is TransportAvailability.Unavailable) {
+                activeSessionErrorMessage = null
+            }
             state.copy(
                 availability = availability,
                 errorMessage = if (availability is TransportAvailability.Unavailable) {
@@ -94,6 +98,7 @@ class PrototypeViewModel(
 
     fun updatePermissionStatus(status: PermissionStatus) {
         _uiState.update { state ->
+            activeSessionErrorMessage = null
             state.copy(
                 permissionStatus = status,
                 errorMessage = if (status is PermissionStatus.Denied) status.message else null,
@@ -105,6 +110,7 @@ class PrototypeViewModel(
         val availability = safeCheckAvailability()
         if (availability is TransportAvailability.Unavailable) {
             _uiState.update {
+                activeSessionErrorMessage = null
                 it.copy(
                     availability = availability,
                     errorMessage = "${availability.reason} ${availability.resolutionHint}",
@@ -115,11 +121,15 @@ class PrototypeViewModel(
         }
 
         viewModelScope.launch {
-            _uiState.update { it.copy(errorMessage = null, statusMessage = "Starting advertising...") }
+            _uiState.update {
+                activeSessionErrorMessage = null
+                it.copy(errorMessage = null, statusMessage = "Starting advertising...")
+            }
             val result = safeTransportResult { transport.startAdvertising(localDisplayName, serviceId) }
             result.fold(
                 onSuccess = {
                     _uiState.update { state ->
+                        activeSessionErrorMessage = null
                         appendLog(
                             state.copy(
                                 isAdvertising = true,
@@ -132,6 +142,7 @@ class PrototypeViewModel(
                 },
                 onFailure = { error ->
                     _uiState.update { state ->
+                        activeSessionErrorMessage = null
                         appendLog(
                             state.copy(
                                 isAdvertising = false,
@@ -166,6 +177,7 @@ class PrototypeViewModel(
         val availability = safeCheckAvailability()
         if (availability is TransportAvailability.Unavailable) {
             _uiState.update {
+                activeSessionErrorMessage = null
                 it.copy(
                     availability = availability,
                     errorMessage = "${availability.reason} ${availability.resolutionHint}",
@@ -177,6 +189,7 @@ class PrototypeViewModel(
 
         viewModelScope.launch {
             _uiState.update {
+                activeSessionErrorMessage = null
                 it.copy(
                     errorMessage = null,
                     statusMessage = "Starting nearby discovery...",
@@ -186,6 +199,7 @@ class PrototypeViewModel(
             result.fold(
                 onSuccess = {
                     _uiState.update { state ->
+                        activeSessionErrorMessage = null
                         appendLog(
                             state.copy(
                                 screen = PrototypeScreen.DISCOVERY,
@@ -200,6 +214,7 @@ class PrototypeViewModel(
                 },
                 onFailure = { error ->
                     _uiState.update { state ->
+                        activeSessionErrorMessage = null
                         appendLog(
                             state.copy(
                                 isDiscovering = false,
@@ -246,6 +261,7 @@ class PrototypeViewModel(
 
         viewModelScope.launch {
             _uiState.update { state ->
+                activeSessionErrorMessage = null
                 appendLog(
                     state.copy(
                         requestingPeerId = peer.id,
@@ -263,6 +279,7 @@ class PrototypeViewModel(
                 cancelConnectionTimeout()
                 _uiState.update { state ->
                     if (state.requestingPeerId != peer.id) return@update state
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             requestingPeerId = null,
@@ -283,6 +300,7 @@ class PrototypeViewModel(
 
         viewModelScope.launch {
             _uiState.update { state ->
+                activeSessionErrorMessage = null
                 appendLog(
                     state.copy(
                         localAcceptedAuth = true,
@@ -304,6 +322,7 @@ class PrototypeViewModel(
                 cancelConnectionTimeout()
                 _uiState.update { state ->
                     if (state.pendingAuthentication?.peerId != pending.peerId) return@update state
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
@@ -328,6 +347,7 @@ class PrototypeViewModel(
         viewModelScope.launch {
             safeTransportResult { transport.rejectConnection(pending.peerId) }
             _uiState.update { state ->
+                activeSessionErrorMessage = null
                 appendLog(
                     state.copy(
                         screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
@@ -369,7 +389,9 @@ class PrototypeViewModel(
                 }
             }
             _uiState.update {
-                it.copy(errorMessage = ex.message ?: "Failed to encode PING.")
+                val message = ex.message ?: "Failed to encode PING."
+                activeSessionErrorMessage = message
+                it.copy(errorMessage = message)
             }
             return
         }
@@ -382,6 +404,7 @@ class PrototypeViewModel(
                         if (state.connectedPeer?.peerId != peer.peerId || !isActiveSession(sessionId)) {
                             return@update state
                         }
+                        activeSessionErrorMessage = null
                         appendLog(
                             state.copy(
                                 lastPingSequence = maxOf(state.lastPingSequence, sequence),
@@ -402,9 +425,11 @@ class PrototypeViewModel(
                         if (state.connectedPeer?.peerId != peer.peerId || !isActiveSession(sessionId)) {
                             return@update state
                         }
+                        val message = error.message ?: "Failed to send PING."
+                        activeSessionErrorMessage = message
                         appendLog(
                             state.copy(
-                                errorMessage = error.message ?: "Failed to send PING.",
+                                errorMessage = message,
                                 statusMessage = "PING failed.",
                             ),
                             "Failed to send PING #$sequence: ${error.message ?: "unknown"}",
@@ -428,6 +453,7 @@ class PrototypeViewModel(
                 safeTransportUnit { transport.disconnectFromPeer(peerId) }
             }
             _uiState.update { state ->
+                activeSessionErrorMessage = null
                 appendLog(
                     state.copy(
                         screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
@@ -448,7 +474,10 @@ class PrototypeViewModel(
     }
 
     fun clearError() {
-        _uiState.update { it.copy(errorMessage = null) }
+        _uiState.update {
+            activeSessionErrorMessage = null
+            it.copy(errorMessage = null)
+        }
     }
 
     override fun onCleared() {
@@ -558,6 +587,7 @@ class PrototypeViewModel(
                     "Authentication timed out before both devices accepted."
                 )
                 _uiState.update { state ->
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             screen = PrototypeScreen.AUTHENTICATION,
@@ -602,6 +632,7 @@ class PrototypeViewModel(
                     safeTransportUnit { transport.stopDiscovery() }
                 }
                 _uiState.update { state ->
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             screen = PrototypeScreen.CONNECTED,
@@ -636,6 +667,7 @@ class PrototypeViewModel(
                 }
                 cancelConnectionTimeout()
                 _uiState.update { state ->
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
@@ -664,6 +696,7 @@ class PrototypeViewModel(
                 }
                 cancelConnectionTimeout()
                 _uiState.update { state ->
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
@@ -694,6 +727,9 @@ class PrototypeViewModel(
                 cancelConnectionTimeout()
                 clearPingSession()
                 _uiState.update { state ->
+                    val clearStaleSessionError =
+                        activeSessionErrorMessage != null && state.errorMessage == activeSessionErrorMessage
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(
                             screen = if (state.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
@@ -705,6 +741,7 @@ class PrototypeViewModel(
                             lastPongSequence = null,
                             lastPongRoundTripMs = null,
                             statusMessage = event.reason,
+                            errorMessage = if (clearStaleSessionError) null else state.errorMessage,
                         ),
                         event.reason,
                     )
@@ -720,11 +757,11 @@ class PrototypeViewModel(
                     event.peerId == _uiState.value.connectedPeer?.peerId &&
                     (event.status == TransferStatus.FAILURE || event.status == TransferStatus.CANCELED)
                 ) {
+                    val message = "Payload transfer ${event.status.name.lowercase()}."
                     _uiState.update { state ->
+                        activeSessionErrorMessage = message
                         appendLog(
-                            state.copy(
-                                errorMessage = "Payload transfer ${event.status.name.lowercase()}.",
-                            ),
+                            state.copy(errorMessage = message),
                             "Payload #${event.payloadId} ${event.status.name.lowercase()}.",
                             isError = true,
                         )
@@ -734,6 +771,7 @@ class PrototypeViewModel(
 
             is TransportEvent.ErrorOccurred -> {
                 _uiState.update { state ->
+                    activeSessionErrorMessage = null
                     appendLog(
                         state.copy(errorMessage = event.message),
                         event.message,
@@ -748,8 +786,10 @@ class PrototypeViewModel(
         val activePeer = _uiState.value.connectedPeer
         if (activePeer == null || activePeer.peerId != peerId) {
             _uiState.update { state ->
+                val message = "Ignored payload from non-active peer."
+                activeSessionErrorMessage = message
                 appendLog(
-                    state.copy(errorMessage = "Ignored payload from non-active peer."),
+                    state.copy(errorMessage = message),
                     "Rejected payload from non-active peer.",
                     isError = true,
                 )
@@ -796,9 +836,11 @@ class PrototypeViewModel(
                                         ) {
                                             return@update state
                                         }
+                                        val message = error.message ?: "Failed to reply with PONG."
+                                        activeSessionErrorMessage = message
                                         appendLog(
                                             state.copy(
-                                                errorMessage = error.message ?: "Failed to reply with PONG.",
+                                                errorMessage = message,
                                             ),
                                             "Failed to send PONG #${message.sequence}.",
                                             isError = true,
@@ -839,6 +881,7 @@ class PrototypeViewModel(
 
                         val rtt = (clockMs() - matchedSentAt).coerceAtLeast(0L)
                         _uiState.update { state ->
+                            activeSessionErrorMessage = null
                             appendLog(
                                 state.copy(
                                     lastPongSequence = message.sequence,
@@ -854,9 +897,11 @@ class PrototypeViewModel(
             },
             onFailure = { error ->
                 _uiState.update { state ->
+                    val errMsg = "Rejected invalid message: ${error.message}"
+                    activeSessionErrorMessage = errMsg
                     appendLog(
-                        state.copy(errorMessage = "Rejected invalid message: ${error.message}"),
-                        "Rejected invalid message: ${error.message}",
+                        state.copy(errorMessage = errMsg),
+                        errMsg,
                         isError = true,
                     )
                 }
@@ -878,6 +923,7 @@ class PrototypeViewModel(
                     safeTransportUnit { transport.disconnectFromPeer(peerId) }
                 }
                 _uiState.update { current ->
+                    activeSessionErrorMessage = null
                     appendLog(
                         current.copy(
                             screen = if (current.isDiscovering) PrototypeScreen.DISCOVERY else PrototypeScreen.HOME,
