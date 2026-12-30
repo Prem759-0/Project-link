@@ -1,24 +1,24 @@
-# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.3.4, Revision 3.3.4)
+# Project LINK — Persistent Trusted-Device Pairing Design (Task 3.3G.3.5, Revision 3.3.5)
 
 **Status:** **PROPOSED — NOT YET SECURITY-APPROVED. PAIRING, RECONNECT, TLS, STORAGE-WRITE, JOURNAL & CAPABILITY PROTOCOLS NOT IMPLEMENTED.**
-**Revision:** Revision 3.3.4 (addresses ChatGPT independent review findings `CA-11`–`CA-14` on Revision 3.3.3; preserves `CA-01`–`CA-10`, `CHT-01`–`CHT-13`, and `F-01`–`F-13`)
+**Revision:** Revision 3.3.5 (addresses ChatGPT independent review findings `CA-15`–`CA-17` and `CA-12` buffer-preservation clarification on Revision 3.3.4; preserves `CA-01`–`CA-14`, `CHT-01`–`CHT-13`, and `F-01`–`F-13`)
 **Author:** Antigravity (architecture documentation & foundation owner)
 **Security Reviewers (next gate):** Claude Account 1 & ChatGPT (independent re-review required before any implementation)
-**Prior External Review:** Claude Account 1 approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` v1 schema/foundations & backup exclusions). Third review verdict on Revision 3.2: **B — Approve with Changes**. Adversarial reviews produced `CA-01`–`CA-10` (Rev 3.3.3) and `CA-11`–`CA-14` (Rev 3.3.4). **NO pairing, QR, reconnect, TLS, Forget, journal, or capability-enforcement protocol is approved.**
-**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `e138178e01878c9471bba33c50c207a33111f34b` (21 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
+**Prior External Review:** Claude Account 1 approved **only** Task 3.3B-1 (`DeviceIdentityProvider`) and Task 3.3B-2 (`TrustedDeviceStore` v1 schema/foundations & backup exclusions). Third review verdict on Revision 3.2: **B — Approve with Changes**. Reviews produced `CA-01`–`CA-10` (Rev 3.3.3), `CA-11`–`CA-14` (Rev 3.3.4), and `CA-15`–`CA-17` (Rev 3.3.5). **NO pairing, QR, reconnect, TLS, Forget, journal, migration, or capability-enforcement protocol is approved.**
+**Repository Baseline:** Branch `feat/android-nearby-prototype`, commit `885048b67eb2706bb590c5aee1dd07d2ea553c84` (22 commits ahead of `main`, 0 behind; PR #1 open and unmerged)
 
 Related: [PAIRING.md](PAIRING.md), [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md), [MASTER_ARCHITECTURE.md](MASTER_ARCHITECTURE.md), [CONNECTIVITY_ENGINE.md](CONNECTIVITY_ENGINE.md), [API.md](API.md), [AI_DECISION_LOG.md](AI_DECISION_LOG.md), [STATUS.md](STATUS.md).
 
 > **Approval & Implementation Boundary**
 > - **Implemented & CI-verified foundations only:** `DeviceIdentityProvider` (Task 3.3B-1), `TrustedDeviceStore` v1 schema/storage & backup exclusions (Task 3.3B-2), P-256/SQLite runtime hardening + API 35 emulator CI (Task 3.3B-D), local-only identity bootstrap & Home "This Device" card (Task 3.3C), temporary session hardening & `LINKPROTO` v2 correlation (Tasks 3.3E / 3.3E.1).
-> - **NOT approved / NOT implemented:** QR invitation generation/scanning, `CAMERA` permission, `LKPR` wire protocol (incl. `0x07 PAIR_ACTIVE_COMMIT_ACK` and `RECONNECT-V2` `0x11`–`0x14`), `LKBS` chunk adapter, TLS 1.3 transport / `SSLEngine` framing, `Payload.Type.STREAM`, Nearby `getRawAuthenticationToken()`, `LK1:` / `LKB1:` rendezvous advertising, `insertActivePeer`, `forgetActivePeer`, attempt-scoped cancel cleanup, proposed schema v2 `pending_trust_ops` journal, durable-first Forget/Revoke barrier, in-memory pairing consent flow, trusted reconnect, binary capability codec, directional capability enforcement, and end-to-end encrypted data channels.
-> - **Open blockers & gates preserved:** **`F-08`** (open pending `CA-11` approval), **`U-1`** (hard blocker), **`U-5`** (hard blocker for pairing implementation until commit, cancellation, journal/migration, storage, and revocation contracts are approved), **`U-9`** (blocker for Windows channel-binding implementation), and **`U-10`** (hard gate before file, screen, clipboard, or remote-control payloads).
+> - **NOT approved / NOT implemented:** QR invitation generation/scanning, `CAMERA` permission, `LKPR` wire protocol (incl. `0x04` v2 `flow_b_rendezvous_token`, `0x07`, and `RECONNECT-V2` `0x11`–`0x14`), `LKBS` chunk adapter, TLS 1.3 transport / `SSLEngine` framing, `Payload.Type.STREAM`, Nearby `getRawAuthenticationToken()`, `LK1:` / `LKB1:` rendezvous advertising, `insertActivePeer`, `forgetActivePeer`, attempt-scoped cancel cleanup, proposed schema v2 `pending_trust_ops` journal, durable-first Forget/Revoke barrier, in-memory pairing consent flow, trusted reconnect, binary capability codec, directional capability enforcement, and end-to-end encrypted data channels.
+> - **Open blockers & gates preserved:** **`F-08`** (open pending `CA-11`/`CA-16` approval), **`U-1`** (hard blocker), **`U-5`** (hard blocker for pairing implementation until commit, cancellation, journal/migration, storage, and revocation contracts are approved), **`U-9`** (blocker for Windows channel-binding implementation), and **`U-10`** (hard gate before file, screen, clipboard, or remote-control payloads).
 
 ---
 
 ## 1. Existing Architecture & Verified Repository Facts
 
-Inspected directly on `feat/android-nearby-prototype` (`e138178e01878c9471bba33c50c207a33111f34b`):
+Inspected directly on `feat/android-nearby-prototype` (`885048b67eb2706bb590c5aee1dd07d2ea553c84`):
 
 | Capability | Verified Status | Evidence |
 | --- | --- | --- |
@@ -34,43 +34,37 @@ Inspected directly on `feat/android-nearby-prototype` (`e138178e01878c9471bba33c
 | Existing `CapabilityCodec.decodeStrict()` | **Verified (lenient JSON — NOT canonical for cross-platform signing)** | `trust/TrustedDeviceModels.kt` |
 | Task 3.3C: Local device identity bootstrap & Home "This Device" card | **Verified (CI `52319876574`, `52341365421`, `52341374854`; real-device persistence PENDING)** | `identity/LocalIdentityBootstrap.kt`, `state/PrototypeViewModel.kt`, `ui/screens/HomeScreen.kt` |
 | Tasks 3.3E & 3.3E.1: Temporary session hardening, atomic `PING` & outgoing-request race guard | **Verified (CI `52341365421` & `52341374854`: 67/67 JVM, 3/3 API 35 emulator)** | `state/PrototypeViewModel.kt`, `nearby/NearbyConnectionsAdapter.kt`, `PrototypeViewModelTest.kt` |
-| `getRawAuthenticationToken()`, `Payload.Type.STREAM`, `LKBS`, `insertActivePeer`, `forgetActivePeer`, `pending_trust_ops`, QR pairing (`LKPR`), `0x07`, `RECONNECT-V2` (`0x11`–`0x14`), TLS 1.3 transport, binary `cap_list`, E2E data channel | **NOT APPROVED / NOT IMPLEMENTED** | Deferred (`U-1`, `U-5`, `U-9`, `U-10`) |
+| `getRawAuthenticationToken()`, `Payload.Type.STREAM`, `LKBS`, `insertActivePeer`, `forgetActivePeer`, `pending_trust_ops`, QR pairing (`LKPR`), `0x04` v2 token, `0x07`, `RECONNECT-V2` (`0x11`–`0x14`), TLS 1.3 transport, binary `cap_list`, E2E data channel | **NOT APPROVED / NOT IMPLEMENTED** | Deferred (`U-1`, `U-5`, `U-9`, `U-10`) |
 
 ---
 
 ## 2. Review Finding Resolution Matrices
 
-### 2.1 Revision 3.3.4 Review Corrections (`CA-11`–`CA-14`, New)
+### 2.1 Revision 3.3.5 Review Corrections (`CA-15`–`CA-17` + `CA-12` Clarification, New)
 
-| ID | Severity | Finding (Review of Rev 3.3.3) | Revision 3.3.4 Disposition | Section / Status |
+| ID | Severity | Finding (Review of Rev 3.3.4) | Revision 3.3.5 Disposition | Section / Status |
 | --- | --- | --- | --- | --- |
-| **CA-11** | **Medium** | `0x11 RECONNECT_INIT` leaked `original_pairing_hash`, `initiator_spki_sha256`, and `responder_spki_sha256` to unauthenticated Nearby candidates spoofing `LKB1:` / `LINK-Rcv-` (`F-08`) | Replaced with **staged Responder-first `RECONNECT-V2` (`0x11`–`0x14`)**: `0x11` sends **only 32 random bytes** (`initiator_nonce`); Responder proves expected saved P-256 key in `0x12` (**no** `pairing_hash`, **no** caps) over `(channel_binding, initiator_nonce, responder_nonce)`; Initiator verifies exact saved peer **before** disclosing `original_pairing_hash`, `initiator_spki_der`, or caps in `0x13`; Responder verifies & confirms in `0x14`. Zero new shared secret invented; zero schema migration required. Documented Responder-side privacy caveat, future `lookup_secret` option, and Flow B/C spoofing analysis (incl. bounded 3-candidate retry & UX-only 4-digit hint). | §3.5–§3.6, §4.5–§4.6, §7.1, §7.3, §7.5 / **Design completed — needs independent review (`F-08` stays OPEN)** |
-| **CA-12** | **Medium** | 4,096 B max decrypted `LKPR` buffer cannot hold a full 16,384 B TLS 1.3 `TLSPlaintext` record during `SSLEngine.unwrap()` | Separated **3 distinct buffers**: (1) encrypted TLS network-input buffer (`netInBuf`, sized via `getPacketBufferSize()`, cap 65,536 B), (2) TLS plaintext scratch buffer (`appScratchBuf`, sized via `getApplicationBufferSize()`, min 16,384 B, cap 32,768 B), and (3) incremental `LKPR` decoder buffer (`lkprDecoderBuf`, retained 4,096 B, 2,048 B max LKPR frame). Added explicit `OK`, `BUFFER_OVERFLOW`, `BUFFER_UNDERFLOW`, `CLOSED` handling, fail-closed oversized-provider-buffer rule, and slice-by-slice drain backpressure. | §3.4, §10.1 / **Design completed — needs review & prototype validation** |
-| **CA-13** | **Medium** | In-memory fail-closed gate does **not** survive process death if `insertActivePeer` or Forget/Revoke was interrupted | Proposed **durable schema v2 `pending_trust_ops` journal** (**NOT implemented**) distinguishing all 7 cancellation stages, atomic intent + cleanup + journal removal, and **mandatory fail-closed startup recovery gate** before any Nearby/Flow B/C. Revised `CA-06` restart behavior explicitly (honest statement when crash occurs *before* intent row commits). | §6.2–§6.5, §10.1 / **Design completed — needs review & schema-migration approval (`U-5` Hard Blocker)** |
-| **CA-14** | **Low/Medium** | §3.6 said `"Zero application-level LKPR messages ... before proof stage"` — contradicting auth-control frames `0x01`–`0x07` / `0x11`–`0x14` | Explicitly separated **authentication-control frames** (`0x01`–`0x07` in Flow A, incl. `0x05`/`0x07` as control NOT app data; `0x11`–`0x14` in Flow B/C) from **prohibited pre-auth application data / privileged operations**, and pinned the exact transition point (`0x14` verified on Initiator; `0x13` verified & `0x14` send succeeded on Responder; NEVER on Conn 1). | §3.6, §4.5, §7.4, §10.1 / **Design completed — needs review** |
+| **CA-15** | **Medium** | `LKB1:` + `hex(rendezvous_tag_b)` used `HMAC-SHA-256(T, ...)` without a valid secret key and lacked complete derivation rules | Replaced `HMAC-SHA-256(T, ...)` with **CSPRNG 128-bit one-time `flow_b_rendezvous_token`** generated by Flow A's Issuer after Step 5, delivered in encrypted **`0x04 PAIR_ISSUER_PROOF`**, and bound into both **`issuer_full_sig_input_v2`** and **`consent_sig_input_v2`** (no new `msg_type`; no secret derived from `T`; RAM-only 30 s single-use). Compared alternatives, specified missing/malformed/copy handling, and embedded Python 3.15.0 golden vectors. | §4.5–§4.6, §5.2, §7.5, §10.1 / **Design completed — needs review** |
+| **CA-16** | **Medium** | Rev 3.3.4 said disclosing `responder_spki_der` in `0x12` revealed `"not any peer ID"` — misleading because its SHA-256 **is** the pseudonymous device ID | Corrected terminology explicitly: `responder_spki_der` is public-key material whose SHA-256 is a **stable pseudonymous device identifier** (`device_id`), allowing nearby correlation of *Ready to Receive* appearances (without automatically revealing real-world identity). Evaluated v1 residual risk + mandatory **Ready-to-Receive privacy warning**, 60 s window, bounded attempts (3 failed/60 s → auto-stop), and deferred Schema v2 pairwise `lookup_secret` alternative. | §7.3, §7.5, §11 / **Documented residual risk — needs review (`F-08` stays OPEN)** |
+| **CA-17** | **Medium** | Cancellation lifecycle conflated actor receipt with durable `pending_trust_ops` intent acceptance; separate transaction boundaries & per-peer dedup unspecified | Split into **4 explicit states** (`CANCEL_REQUESTED_UI` → `CANCEL_PENDING_PERSISTENCE` → `CANCEL_DURABLY_ACCEPTED` → `CANCEL_COMPLETED`) with honest UI copy at each stage. Specified **exact TX 1 (intent INSERT/upgrade) and atomic TX 2 (target-row op + journal delete)** for `CANCEL_PAIRING`, `FORGET_PEER`, and `REVOKE_PEER`, added **`UNIQUE (public_key_fingerprint)`** with precedence `REVOKE_PEER > FORGET_PEER > CANCEL_PAIRING`, missing/`REVOKED`/duplicate handling, and complete crash/restart matrix. | §6.2–§6.5, §10.1 / **Design completed — needs review & migration approval (`U-5` Hard Blocker)** |
+| **CA-12 (clarification)** | **Medium** | `BUFFER_OVERFLOW` grow-once did not explicitly state how already-produced plaintext in `appScratchBuf` is preserved | Explicitly mandated draining/copying `[0, appScratchBuf.position())` before replacing `appScratchBuf` (never discard buffered plaintext!) per Oracle `SSLEngine` guidance, keeping all existing ceilings & fail-closed checks. | §3.4, §10.1 / **Design completed — needs prototype validation** |
 
-### 2.2 Revision 3.3.3 Adversarial Review Corrections (`CA-01`–`CA-10`, Preserved)
+### 2.2 Revision 3.3.4 Review Corrections (`CA-11`–`CA-14`, Preserved)
 
-| ID | Finding (Rev 3.3.2 Review) | Revision 3.3.3 / 3.3.4 Disposition | Section / Status |
-| --- | --- | --- | --- |
-| **CA-01** | Explicit cancellation during `COMMITTING_A` / `AWAIT_PEER_COMMIT_ACK` could leave usable `ACTIVE` row | All 6 cancel points + attempt-scoped SQLite cleanup; crash durability strengthened in Rev 3.3.4 via proposed `pending_trust_ops` journal (`CA-13`). | §6.4 / **Needs review (`U-5` Hard Blocker)** |
-| **CA-02** | Closing Conn 1 left Flow B / C rediscovery undefined | Privacy-preserving Nearby rendezvous (`LK1:`, `LKB1:`, `LINK-Rcv-`); spoofing analysis deepened in Rev 3.3.4 (`CA-11`). | §7.1, §7.5 / **Needs review & physical validation** |
-| **CA-03** | TLS lifetime ambiguity vs. RFC 9266 §4.1 | `LKPR-PAIR-V1` (Conn 1) vs. `LKPR-SESSION-V1` (Conn 1b/2, 1 auth instance + app session + close). | §3.2, §7.1, §7.6 / **Needs review (`U-1` Open)** |
-| **CA-04** | Missing Nearby `BYTES`-to-TLS byte-stream adapter | 3-layer `BYTES` → `LKBS` → incremental `LKPR` adapter; plaintext scratch buffer fixed in Rev 3.3.4 (`CA-12`). | §3.4 / **Needs review & prototype validation** |
-| **CA-05** | Missing `0x07` drain, `onDisconnected` race, `0x06` table & terminal precedence | Single-threaded actor serialization, `0x07` drain (≤3 s), bounded `onDisconnected` drain, `0x06` in every state, deterministic precedence. | §4.5, §7.2 / **Needs review** |
-| **CA-06** | `Forget`/`Revoke` waited on in-flight work before durable DB write | 7-step durable-first sequence; crash-before-intent honesty refined in Rev 3.3.4 (`CA-13`). | §6.2–§6.3 / **Needs review (`U-5` Hard Blocker)** |
-| **CA-07** | Schannel `cbLabel` omitted NUL terminator | `SecPkgContext_KeyingMaterialInfo`: **`cbLabel = 25`** (incl. NUL; stripped by Schannel; RFC label stays 24 B); `pbContextValue = NULL` when `cbContextValue = 0`. | §3.3, §4.6 / **Parity unverified (`U-9`)** |
-| **CA-08** | Missing dedicated TLS 1.3 setup & config section | Dedicated §3.6 (TLS 1.3 only, ephemeral per-engine cert, no global trust-all, no 0-RTT, resumption disabled in v1, `exporter_secret` only); auth-control wording fixed in Rev 3.3.4 (`CA-14`). | §3.6 / **Needs review & prototype validation** |
-| **CA-09** | Copied-QR availability risk overstated SAS protection | Residual DoS risk acknowledged honestly; exact Gate 2 UI wording + Cancel & New QR. | §5.1, §5.2 / **Documented residual availability risk** |
-| **CA-10** | Ambiguous `"run Forget"` recovery wording | Explicit `"On this phone..."` / `"On the other phone..."` device-specific instructions everywhere. | §6.4–§6.5, §7.2 / **Needs review** |
+| ID | Severity | Finding (Review of Rev 3.3.3) | Revision 3.3.4 / 3.3.5 Disposition | Section / Status |
+| --- | --- | --- | --- | --- |
+| **CA-11** | **Medium** | `0x11` leaked static IDs / `pairing_hash` to fake Nearby candidates (`F-08`) | Staged Responder-first `RECONNECT-V2` (`0x11` 32 B nonce only → `0x12` Responder proof → Initiator verifies → `0x13` → `0x14`). Responder SPKI privacy wording corrected in Rev 3.3.5 (`CA-16`). | §7.3, §7.5 / **Needs review (`F-08` stays OPEN)** |
+| **CA-12** | **Medium** | 4,096 B max decrypted `LKPR` buffer too small for 16,384 B TLS plaintext record | 3-buffer model (`netInBuf` / `appScratchBuf` cap 32,768 B / `lkprDecoderBuf` 4,096 B) + status handling + Rev 3.3.5 plaintext-preservation rule. | §3.4 / **Needs review & prototype validation** |
+| **CA-13** | **Medium** | In-memory fail-closed gate does not survive process death | Proposed Schema v2 `pending_trust_ops` journal; TX 1 / TX 2 & UI states tightened in Rev 3.3.5 (`CA-17`). | §6.2–§6.5 / **Needs review (`U-5` Hard Blocker)** |
+| **CA-14** | **Low/Medium** | Contradictory `"Zero application-level LKPR messages"` wording in §3.6 | Explicit auth-control (`0x01`–`0x07`, `0x11`–`0x14`) vs. prohibited pre-auth app-data separation. | §3.6, §4.5, §7.4 / **Needs review** |
 
-### 2.3 Earlier Audit Matrices (`CHT-01`–`CHT-13` & `F-01`–`F-13`, Preserved)
+### 2.3 Earlier Audit Matrices (`CA-01`–`CA-10`, `CHT-01`–`CHT-13`, `F-01`–`F-13`, Preserved)
 
 | Matrix | Summary of Preserved Dispositions | Open / Blocked Items |
 | --- | --- | --- |
-| **`CHT-11`–`CHT-13`** | `CHT-11`: **RFC 9846** (July 2026, obsoletes RFC 8446, updates RFC 5705) §7.5 (`null` == empty on TLS 1.3; TLS 1.2 excluded), `conscrypt-android:2.10.0`, Schannel empty-context note (+ `CA-07`), `dotnet/runtime#112529` (`open`/`api-approved`/`Future`). `CHT-12`: signed `0x07` Flow A commit barrier. `CHT-13`: malformed `0x03`, invalid `qr_tag`, and invalid `scanner_full_sig` do **not** burn QR or zero Issuer's `qr_secret`. | `U-1`, `U-5`, `U-6`, `U-9` |
-| **`CHT-01`–`CHT-10`** | `CHT-01`: distinct Conn 1 / 1b / 2 (`CA-03`). `CHT-02`: transparent vs. terminating relay. `CHT-03`: `TLS 1.3 encrypted transport + channel-bound app-layer device auth`. `CHT-04`: API 26–35 matrix. `CHT-05`: `.NET #112529` unreleased. `CHT-06`: one-way `STREAM` & `BYTES`-only adapter (`CA-04`). `CHT-07`: serial actor (`CA-06`). `CHT-08`: exact v1 schema SQL (+ `CA-01`, `CA-13`). `CHT-09`: Python 3.15.0 golden vectors (+ `RECONNECT-V2`). `CHT-10`: §9.1 tentative rate limits. | `U-1`, `U-5`, `U-6`, `U-9` |
-| **`F-01`–`F-13`** | `F-01`: `raw_auth_token` undocumented (`U-1`). `F-02`: 3-gate SAS + `CA-09`. `F-03`: storage/cancel/revocation (`U-5`). `F-04`: binary `cap_list` + TCB caveat. `F-05`: `0x07` barrier. `F-06`: E2E encryption (`U-10`). `F-07`: DoS-safe QR (`CHT-13`/`CA-09`). **`F-08`: pre-auth ID leak (`CA-11` — stays OPEN until approved!)**. `F-09`: peer-ID-scoped `0x06`. `F-10`: send ban until final proof (`0x14`/`0x13`). `F-11`: BLE ad lengths (`P12`). `F-12`: ZXing `String` caveat. `F-13`: unified `0x06(0x0004)` + TCB caveat. | **`F-08` OPEN**, `U-1`, `U-5`, `U-6`, `U-10` |
+| **`CA-01`–`CA-10`** | `CA-01`: 6 cancel points + attempt-scoped cleanup (`CA-13`/`CA-17`). `CA-02`: Flows A/B/C rendezvous (`CA-15`). `CA-03`: RFC 9266 §4.1 `LKPR-PAIR-V1`/`LKPR-SESSION-V1`. `CA-04`: `LKBS` adapter (`CA-12`). `CA-05`: actor drain & precedence. `CA-06`: durable-first Forget/Revoke (`CA-13`/`CA-17`). `CA-07`: Schannel `cbLabel = 25`. `CA-08`: §3.6 TLS config (`CA-14`). `CA-09`: copied-QR residual DoS copy. `CA-10`: device-specific recovery prompts. | `U-1`, `U-5`, `U-6`, `U-9` |
+| **`CHT-01`–`CHT-13`** | `CHT-01`: distinct conns. `CHT-02`: relay models. `CHT-03`: `TLS 1.3 encrypted transport + channel-bound app-layer device auth`. `CHT-04`: API 26–35 matrix. `CHT-05`: `.NET #112529` unreleased. `CHT-06`: one-way `STREAM` / `BYTES`-only. `CHT-07`: serial actor. `CHT-08`: v1 schema SQL. `CHT-09`: Python 3.15.0 vectors (+ `CA-15` v2 vectors). `CHT-10`: §9.1 limits. `CHT-11`: **RFC 9846** §7.5 (TLS 1.2 excluded, `conscrypt-android:2.10.0`). `CHT-12`: signed `0x07` barrier. `CHT-13`: DoS-safe QR consumption. | `U-1`, `U-5`, `U-6`, `U-9` |
+| **`F-01`–`F-13`** | `F-01`: `raw_auth_token` (`U-1`). `F-02`: 3-gate SAS. `F-03`: storage/cancel/revocation (`U-5`). `F-04`: binary `cap_list`. `F-05`: `0x07` barrier. `F-06`: E2E encryption (`U-10`). `F-07`: DoS-safe QR. **`F-08`: pre-auth identity leak (`CA-11`/`CA-16` — OPEN!)**. `F-09`: peer-ID `0x06`. `F-10`: send ban pre-`0x14`/`0x13`. `F-11`: BLE ad length (`P12`). `F-12`: ZXing `String`. `F-13`: generic `0x06(0x0004)`. | **`F-08` OPEN**, `U-1`, `U-5`, `U-6`, `U-10` |
 
 ---
 
@@ -92,66 +86,60 @@ Inspected directly on `feat/android-nearby-prototype` (`e138178e01878c9471bba33c
 
 ### 3.2 RFC 9846 §7.5 Exporter & RFC 9266 §4.1 Single-Protocol Lifetime (`CHT-01`, `CHT-11`, `CA-03`)
 
-- **Formula (RFC 9846 §7.5):** `HKDF-Expand-Label(Derive-Secret(Secret, label, ""), "exporter", Hash(context_value), key_length)`. Under TLS 1.3, absent/`null` context produces the **exact same value** as empty context `""` (historical distinction applies to TLS 1.2 / RFC 5705 only). Always pass explicit `ByteArray(0)` / `ReadOnlySpan<byte>.Empty` and **reject TLS 1.2**.
+- **Formula (RFC 9846 §7.5):** `HKDF-Expand-Label(Derive-Secret(Secret, label, ""), "exporter", Hash(context_value), key_length)`. Under TLS 1.3, absent/`null` context == empty context `""` (historical difference is TLS 1.2 / RFC 5705 only). Always pass explicit `ByteArray(0)` / `ReadOnlySpan<byte>.Empty` and **reject TLS 1.2**.
 - **Secret (`CA-08`):** Use **`exporter_secret`** exclusively (never `early_exporter_secret`).
-- **RFC 9266 §2 inputs:** Label ASCII `EXPORTER-Channel-Binding` (24 B, **no NUL** on Android/OpenSSL; Schannel struct uses `cbLabel = 25`, §3.3), zero-length context, **32-byte** output (channel-binding input only — never an AEAD/MAC key).
-- **RFC 9266 §4.1 lifetime (`CA-03`, §7.6):** Conn 1 (`LKPR-PAIR-V1`, Flow A only, 0 app data, close right after `FLOW_A_COMPLETE`); Conn 1b/Conn 2 (`LKPR-SESSION-V1`, 1 auth instance `0x11`–`0x14` + authenticated app session on same TLS conn + immediate close on session end). **Zero second auth mechanism or exporter reuse.**
+- **RFC 9266 §2 inputs:** Label ASCII `EXPORTER-Channel-Binding` (24 B, **no NUL** on Android/OpenSSL; Schannel struct `cbLabel = 25`, §3.3), zero-length context, **32-byte** output (channel-binding input only — never an AEAD/MAC key).
+- **RFC 9266 §4.1 lifetime (`CA-03`, §7.6):** Conn 1 (`LKPR-PAIR-V1`, Flow A only, 0 app data, immediate close post-`0x07`); Conn 1b/Conn 2 (`LKPR-SESSION-V1`, 1 auth instance `0x11`–`0x14` + app session on same TLS conn + immediate close on session end). **Zero second auth mechanism or exporter reuse.**
 
 ### 3.3 Platform Exporter Compatibility (`CHT-04`, `CHT-05`, `CHT-11`, `CA-07`)
 
 | Platform / API | Availability | Label & Context Representation | Status |
 | --- | --- | --- | --- |
-| **Android `SSLEngines.exportKeyingMaterial`** | `SSLEngines` API 29+; method **API 31+** (unavailable on stock API 26–30) | `"EXPORTER-Channel-Binding"` (24 B, **no NUL**); always pass `ByteArray(0)`, reject TLS 1.2. *(Javadoc reflects RFC 5705; Conscrypt/BoringSSL maps `null` == empty on TLS 1.3.)* | API 31–35 released (parity PENDING); API 26–30 unsupported on stock |
+| **Android `SSLEngines.exportKeyingMaterial`** | `SSLEngines` API 29+; method **API 31+** (unavailable on stock API 26–30) | `"EXPORTER-Channel-Binding"` (24 B, **no NUL**); always pass `ByteArray(0)`, reject TLS 1.2. | API 31–35 released (parity PENDING); API 26–30 unsupported on stock |
 | **Bundled `org.conscrypt:conscrypt-android`** | **`2.10.0`** (2026-11-24); drops API ≤ 23 (covers API 26–35) | 24 B, **no NUL**; `null` == empty on TLS 1.3, distinct on TLS 1.2 | Experimental / UNVERIFIED |
 | **Windows Schannel (`SecPkgContext_KeyingMaterialInfo`)** | Win 11 / Server 2022+ for native TLS 1.3 (user-mode only) | **`cbLabel = 25`** (includes trailing NUL; stripped before mixing); `pbContextValue = NULL` when `cbContextValue = 0`. *(Do **not** copy `+1` NUL elsewhere!)* | Parity **UNVERIFIED (`U-9`)** |
-| **`.NET` (`dotnet/runtime#112529`)** | `open`, `api-approved`, milestone **`Future`** (updated `2026-10-01`) | `ReadOnlySpan<byte>` approved shape (`SslStream` vs. `TlsSession` open); prototype Win/Linux (`PlatformNotSupportedException` macOS/Android) | **NOT released — blocker (`U-1`/`U-9`)** |
+| **`.NET` (`dotnet/runtime#112529`)** | `open`, `api-approved`, milestone **`Future`** (updated `2026-10-01`) | `ReadOnlySpan<byte>` approved shape (`SslStream` vs. `TlsSession` open); prototype Win/Linux | **NOT released — blocker (`U-1`/`U-9`)** |
 
 ### 3.4 Three-Layer `Nearby BYTES` → `LKBS` → `SSLEngine` Buffers → `LKPR` (`CA-04`, `CA-12`)
 
-*Verified Nearby facts:* Same-type (`BYTES` with `BYTES`) payloads arrive in send order (no cross-type guarantee). Google's current `MAX_BYTES_DATA_SIZE` is `1,047,552` B; repo enforces conservative `32,768` B (`PingPongProtocol.kt`). `NearbyConnectionsAdapter.kt` is `BYTES`-only (no `STREAM`, not TLS-ready).
+*Verified Nearby facts:* Same-type (`BYTES` with `BYTES`) payloads arrive in send order (no cross-type guarantee). Google's current `MAX_BYTES_DATA_SIZE` is `1,047,552` B; repo enforces conservative `32,768` B (`PingPongProtocol.kt`). `NearbyConnectionsAdapter.kt` is `BYTES`-only.
 
 1. **Layer 1 — Nearby `BYTES`:** Discrete payloads carrying 1 `LKBS` chunk each (≤`16,384` B).
 2. **Layer 2 — `LKBS` chunk envelope (10-byte header):**
    `magic ("LK", 2 B) || ver (0x01, 1 B) || flags (0x00 DATA | 0x01 EOF_CLOSE, 1 B) || seq (uint32_be starting at 0, +1 strict, 4 B) || len (uint16_be, 0..16,374; 0 if EOF_CLOSE, 2 B) || data (len B)`
-   - Strict monotonic `seq`: gap, out-of-order, duplicate, `seq` overflow past `2^32 - 1`, or data after `EOF_CLOSE` → fatal abort. Serial single-sender coroutine; backpressure pauses producer at `65,536` B outbound queue until `PayloadTransferUpdate.Status.SUCCESS`.
+   - Strict monotonic `seq`: gap, out-of-order, duplicate, overflow past `2^32 - 1`, or data after `EOF_CLOSE` → fatal abort. Outbound backpressure pauses producer at `65,536` B until `PayloadTransferUpdate.Status.SUCCESS`.
 3. **Layer 3 — Three distinct `SSLEngine` & decoder buffers (RFC 9846 + Oracle `SSLEngine` docs, `CA-12`):**
 
 | Buffer | Sizing Rule | Hard Ceiling | Purpose |
 | --- | --- | ---: | --- |
-| **1. `netInBuf` (encrypted TLS network input)** | `max(session.packetBufferSize, 17_408)` | **`65,536` B** (64 KB) | Holds inbound encrypted `LKBS` bytes waiting for `SSLEngine.unwrap()`. |
-| **2. `appScratchBuf` (TLS plaintext unwrap destination)** | `max(session.applicationBufferSize, 16_384)` | **`32,768` B** (32 KB) | Holds up to one full **16,384-byte TLS 1.3 `TLSPlaintext` record** directly from `SSLEngine.unwrap()` (replaces invalid 4 KB assumption!). |
-| **3. `lkprDecoderBuf` (incremental `LKPR` decoder)** | Fixed | **`4,096` B** (`2 × 2,048` B) | Retains partial header/body across reads; enforces **2,048-byte max `LKPR` frame**. |
+| **1. `netInBuf`** (encrypted TLS input) | `max(session.packetBufferSize, 17_408)` | **`65,536` B** | Inbound encrypted `LKBS` bytes for `SSLEngine.unwrap()`. |
+| **2. `appScratchBuf`** (TLS plaintext unwrap dst) | `max(session.applicationBufferSize, 16_384)` | **`32,768` B** | Holds up to a full **16,384-byte TLS 1.3 `TLSPlaintext` record** directly from `unwrap()`. |
+| **3. `lkprDecoderBuf`** (incremental `LKPR` decoder) | Fixed | **`4,096` B** | Holds partial header/body across reads; enforces **2,048-byte max `LKPR` frame**. |
 
-- **Provider-limit fail-closed rule:** If `session.applicationBufferSize <= 0 || > 32,768` OR `session.packetBufferSize <= 0 || > 65,536` → **abort session immediately** (never allocate unbounded memory!).
+- **Provider-limit fail-closed rule:** `applicationBufferSize <= 0 || > 32,768` or `packetBufferSize <= 0 || > 65,536` → abort immediately.
 - **Exact `SSLEngine.unwrap()` status handling:**
-  - **`OK`:** Stream produced plaintext slice-by-slice from `appScratchBuf` into `lkprDecoderBuf`, decoding complete `LKPR` frames immediately (checking `magic`, `version`, and `body_len <= 2,037` at byte 11 **before** waiting for full body!).
-  - **`BUFFER_OVERFLOW`:** Re-query `session.applicationBufferSize`. If `<= 32,768` and larger than `appScratchBuf`, grow **once** up to ceiling and retry. If already at ceiling or provider requests `> 32,768` → **fail closed** (fatal TLS error, close connection).
-  - **`BUFFER_UNDERFLOW`:** Compact `netInBuf`; ensure capacity up to `min(session.packetBufferSize, 65,536)`; wait for next `LKBS` chunk (never spin-loop). If `EOF_CLOSE` already received with trailing bytes → fatal truncation error.
-  - **`CLOSED`:** Drain any complete decoded frames already in `lkprDecoderBuf`, then finalize graceful close / terminal state.
-- **Backpressure:** While `appScratchBuf` holds undrained plaintext bytes (because `lkprDecoderBuf` / actor queue is full), the TLS reader **MUST pause calling `unwrap()`** — guaranteeing strictly bounded memory under sustained input!
+  - **`OK`:** Stream produced plaintext slice-by-slice from `appScratchBuf` into `lkprDecoderBuf`, decoding complete `LKPR` frames immediately (`magic`/`version`/`body_len <= 2,037` validated at byte 11 before waiting for full body).
+  - **`BUFFER_OVERFLOW` (with mandatory plaintext preservation, `CA-12`):**
+    1. Re-query `targetSize = max(session.applicationBufferSize, 16_384)`. If `targetSize > 32,768` or `targetSize <= appScratchBuf.capacity()` with `position() == 0` → **fail closed** (fatal TLS error, close connection).
+    2. **Preserve any already-produced plaintext in `[0, appScratchBuf.position())` BEFORE reallocating!** First try draining existing plaintext bytes into `lkprDecoderBuf` (if space allows) **and** compacting `appScratchBuf`. If bytes remain in `appScratchBuf` and a larger buffer is needed, allocate `newBuf = ByteBuffer.allocate(targetSize)`, execute **`appScratchBuf.flip(); newBuf.put(appScratchBuf);`**, and swap `appScratchBuf = newBuf` (verify `newBuf.remaining() > 0` before retrying `unwrap()`). **NEVER discard buffered plaintext by blindly replacing `appScratchBuf`!**
+  - **`BUFFER_UNDERFLOW`:** Compact `netInBuf`; grow up to `min(session.packetBufferSize, 65,536)` if needed; wait for next `LKBS` chunk (never spin-loop). Trailing undecodable bytes after `EOF_CLOSE` → fatal truncation error.
+  - **`CLOSED`:** Drain complete decoded frames already in `lkprDecoderBuf`, then finalize graceful close / terminal state.
+- **Backpressure:** Reader MUST pause `unwrap()` while `appScratchBuf` holds undrained plaintext bytes.
 
 ### 3.5 Relay Threat Model (`CHT-02`, `CHT-03`, `U-10`)
 
-- **Transparent byte-forwarding relay (`A ↔ M ↔ B`):** Genuine endpoints share TLS session & exporter; M cannot decrypt/modify, **can** forward/delay/drop/observe metadata; **TLS does NOT prove physical proximity**.
-- **Terminating MitM relay (`A ↔ M` and `M ↔ B`):** Different exporters; outer TLS handshake may complete on ephemeral certs; app-layer P-256 auth fails closed. *(See `CA-11` / §7.3 for preventing pre-auth identity leaks to fake TLS candidates!)*
+- **Transparent byte-forwarding relay (`A ↔ M ↔ B`):** Genuine endpoints share TLS session & exporter; M cannot decrypt/modify, can forward/delay/drop/observe metadata; **TLS does NOT prove physical proximity**.
+- **Terminating MitM relay (`A ↔ M` and `M ↔ B`):** Different exporters; outer TLS may complete on ephemeral certs; app-layer P-256 auth fails closed.
 
 ### 3.6 Safe TLS 1.3 Setup & Configuration (`CA-08`, `CA-14`)
 
 1. **TLS 1.3 ONLY** (`enabledProtocols = arrayOf("TLSv1.3")`). Reject TLS 1.2/1.1/1.0 unconditionally.
 2. **Roles:** `isIncomingConnection == true` (Advertiser) = TLS **Server**; `false` (Discoverer) = TLS **Client**.
-3. **Ephemeral per-engine cert & TrustManager isolation:** Fresh in-memory EC keypair + self-signed cert per connection. **PROHIBITED:** any process-wide/global trust-all `X509TrustManager` or `SSLContext.setDefault(...)`. Any ephemeral cert acceptance is scoped strictly to that single `SSLEngine`.
-4. **Authentication-control vs. application-data separation (`CA-14`):**
-   - **PERMITTED before authentication completes** (strictly scoped to connection type, role, and state):
-     - **`LKPR-PAIR-V1` (Conn 1 / Flow A):** `0x01`–`0x07` only (`0x05 PAIR_CONSENT` and `0x07 PAIR_ACTIVE_COMMIT_ACK` are **pairing/authentication control frames, NOT ordinary application data**).
-     - **`LKPR-SESSION-V1` (Conn 1b / Conn 2 / Flows B & C):** `0x11`–`0x14` only, subject to revised **`CA-11`** ordering (§7.3).
-   - **STRICTLY PROHIBITED before authentication completes:** Application requests & responses; file, screen, clipboard, remote-control, or other user data; any capability operation; any message causing a privileged side effect. *(No app message types invented or data features authorized in this revision.)*
-   - **Exact transition point when app operations become permitted:**
-     - **Conn 1 (`LKPR-PAIR-V1`):** **NEVER** (closes after `0x07`).
-     - **Conn 1b / Conn 2 (`LKPR-SESSION-V1`):** **Initiator** after verifying `0x12`, sending `0x13`, **and** verifying `0x14`; **Responder** after verifying `0x13` **and** `sendBytes` of `0x14` succeeding!
-   - Any non-auth-control / app-data frame received early → **reject immediately (`0x06(0x0003)`), close connection, zero side effects.**
-5. **0-RTT disabled & `exporter_secret` only:** **NO 0-RTT early data.** Always use post-handshake **`exporter_secret`**, never `early_exporter_secret` (RFC 9846 §7.5).
-6. **TLS session resumption disabled in v1** (fresh ephemeral ECDHE per connection; *honest note:* RFC 9266 does **not** require disabling resumption; provider knobs need spike verification).
-7. **Fail-closed:** Any TLS 1.3 unavailability, unsupported/null exporter, invalid cert config, version mismatch, or proof failure → abort immediately. **Never** fall back to plaintext, TLS 1.2, or unverified identity.
+3. **Ephemeral per-engine cert & TrustManager isolation:** Fresh in-memory EC keypair + self-signed cert per connection. **PROHIBITED:** any process-wide/global trust-all `X509TrustManager` or `SSLContext.setDefault(...)`.
+4. **Auth-control vs. app-data separation (`CA-14`):** Permitted pre-auth: **`0x01`–`0x07`** (`LKPR-PAIR-V1`; `0x05`/`0x07` are control, **not** app data) and **`0x11`–`0x14`** (`LKPR-SESSION-V1`). Strictly prohibited pre-auth: app requests/responses, file/screen/clipboard/control/user data, capability ops, or privileged side effects. Transition: **Conn 1:** never (closes post-`0x07`); **Conn 1b/2:** Initiator post-`0x14` verification; Responder post-`0x13` verification **and** `0x14` `sendBytes` success. Early app-data frame → reject `0x06(0x0003)` + close.
+5. **0-RTT disabled & `exporter_secret` only** (never `early_exporter_secret`, RFC 9846 §7.5).
+6. **TLS session resumption disabled in v1** *(RFC 9266 does not require disabling it; provider knobs need spike verification)*.
+7. **Fail-closed** on any TLS/exporter/config/version/proof failure (never fall back to plaintext, TLS 1.2, or unverified identity).
 
 ---
 
@@ -161,75 +149,57 @@ Inspected directly on `feat/android-nearby-prototype` (`e138178e01878c9471bba33c
 
 ### 4.1 Primitives & Binary `cap_list` (`F-04`)
 
-`uint8`/`uint16_be`/`uint32_be` (big-endian), `LP(x) = uint32_be(len) || x`, strict 7-bit ASCII constants, `unverified_display_label` (≤40 code points / ≤120 UTF-8 B, never signed), 32 B CSPRNG nonces, canonical uncompressed P-256 `spki_der` (91 B), `spki_sha256` (32 B), locally derived `device_id = "dev_" + 64 lowercase hex`.
+`uint8`/`uint16_be`/`uint32_be`, `LP(x) = uint32_be(len) || x`, strict 7-bit ASCII constants, `unverified_display_label` (≤40 code points / ≤120 UTF-8 B), 32 B CSPRNG nonces, uncompressed P-256 `spki_der` (91 B), `spki_sha256` (32 B), locally derived `device_id = "dev_" + 64 lowercase hex`.
 ```text
 cap_list = uint16_be(count) || LP(cap_key_1) || ... || LP(cap_key_count)
 // 0 <= count <= 16; [a-z0-9_], 1 <= len <= 32; strictly ascending ASCII; NO duplicates; only "ping_pong" approved today.
 ```
-Existing `CapabilityCodec.decodeStrict()` is lenient JSON — **never** use for signing. Widen lengths to unsigned 64-bit before bounds checks.
+Existing `CapabilityCodec.decodeStrict()` is lenient JSON — never use for signing. Widen lengths to unsigned 64-bit before bounds checks.
 
 ### 4.2 Canonical Frame Envelope & 4.3 Strict Parsing Rules
 
-```text
-frame = magic ("LKPR", 4 B) || version (uint16_be 0x0001, 2 B) || msg_type (uint8, 1 B) || body_len (uint32_be, 4 B) || body (body_len B)
-```
-Header = **11 B**; max complete frame = **2,048 B** (`body_len <= 2,037`). Parsed incrementally from `lkprDecoderBuf` (§3.4). Reject on invalid magic/version, oversized `body_len`, unregistered or wrong-state/wrong-protocol `msg_type`, wrong fixed lengths, duplicate `msg_type` on same conn, invalid UTF-8, invalid `cap_list`, or **early app-data frame before auth completes (`CA-14`)**. *(Malformed `0x03` does NOT burn QR, §5.1 / §9.1.)*
+`frame = magic ("LKPR", 4 B) || version (uint16_be 0x0001, 2 B) || msg_type (uint8, 1 B) || body_len (uint32_be, 4 B) || body (body_len B)` — max complete frame **2,048 B** (`body_len <= 2,037`). Reject on bad magic/version, oversized `body_len`, wrong-state/wrong-protocol/unregistered `msg_type`, wrong fixed length (incl. `flow_b_rendezvous_token != 16 B` in `0x04`, `CA-15`), duplicate `msg_type`, bad UTF-8, invalid `cap_list`, or early app-data frame (`CA-14`). *(Malformed `0x03` does NOT burn QR, §5.1 / §9.1.)*
 
 ### 4.4 Cryptographic Primitives & TCB Honesty
 
-`SHA-256`, `HMAC-SHA-256` (constant-time), `ECDSA` P-256 + `SHA-256` (strict ASN.1 DER; low-S open `U-4`), exact NIST P-256 SPKI (reject compressed EC points, `POINT_INFINITY`, off-curve, RSA, P-384, Ed25519), reject self-pairing. Signed `0x05`/`0x07` prove identity-key possession — not physical tap or honest commit on a compromised OS.
+`SHA-256`, `HMAC-SHA-256` (constant-time), `ECDSA` P-256 + `SHA-256` (strict ASN.1 DER; low-S open `U-4`), exact NIST P-256 SPKI (reject compressed points, `POINT_INFINITY`, off-curve, RSA, P-384, Ed25519), reject self-pairing. Signed `0x05`/`0x07` prove identity-key possession — not physical tap or honest commit on a compromised OS.
 
-### 4.5 Registered `msg_type` Table (`CA-11`, `CA-14`, `CHT-12`)
+### 4.5 Registered `msg_type` Table (`CA-11`, `CA-14`, `CA-15`, `CHT-12`)
 
-**Roles (ALWAYS from local `connectionInfo.isIncomingConnection`):**
-- `LKPR-PAIR-V1` (Conn 1): `true` → `"ISSUER"` (TLS Server), `false` → `"SCANNER"` (TLS Client).
-- `LKPR-SESSION-V1` (Conn 1b / Conn 2): `true` → `"RESPONDER"` (TLS Server), `false` → `"INITIATOR"` (TLS Client).
+**Roles (from local `connectionInfo.isIncomingConnection`):** `LKPR-PAIR-V1`: `true` → `"ISSUER"` (TLS Server), `false` → `"SCANNER"` (TLS Client). `LKPR-SESSION-V1`: `true` → `"RESPONDER"` (TLS Server), `false` → `"INITIATOR"` (TLS Client).
 
-| Code | Name | Direction | Protocol / Class |
+| Code | Name | Direction | Protocol / Body Notes |
 | --- | --- | --- | --- |
-| `0x01` | `PAIR_INIT` | `SCANNER → ISSUER` | `LKPR-PAIR-V1` auth-control (Conn 1) |
-| `0x02` | `PAIR_ISSUER_HELLO` | `ISSUER → SCANNER` | `LKPR-PAIR-V1` auth-control (Conn 1) |
-| `0x03` | `PAIR_SCANNER_PROOF` | `SCANNER → ISSUER` | `LKPR-PAIR-V1` auth-control (Conn 1) |
-| `0x04` | `PAIR_ISSUER_PROOF` | `ISSUER → SCANNER` | `LKPR-PAIR-V1` auth-control (Conn 1) |
-| `0x05` | `PAIR_CONSENT` | Both directions (once each) | `LKPR-PAIR-V1` **auth-control** (Conn 1, NOT app data) |
-| `0x06` | `PAIR_ABORT` | Both directions (terminal, unsigned) | Any state (auth-control; never mutates DB; `event.peerId == activeAttempt.peerId`) |
-| `0x07` | `PAIR_ACTIVE_COMMIT_ACK` | Both directions (once each) | `LKPR-PAIR-V1` **auth-control** (Conn 1, strictly post-local-commit & uncancelled) |
-| **`0x11`** | **`RECONNECT_HELLO`** *(V2)* | `INITIATOR → RESPONDER` | `LKPR-SESSION-V1` auth-control — **ONLY `LP(initiator_nonce)` (0 static IDs, 0 `pairing_hash`!)** |
-| **`0x12`** | **`RECONNECT_RESPONDER_PROOF`** *(V2)* | `RESPONDER → INITIATOR` | `LKPR-SESSION-V1` auth-control — `LP(responder_spki_der) \|\| LP(responder_nonce) \|\| LP(resp_chal_sig)` (**0 `pairing_hash`, 0 caps!**) |
-| **`0x13`** | **`RECONNECT_INITIATOR_PROOF`** *(V2)* | `INITIATOR → RESPONDER` | `LKPR-SESSION-V1` auth-control — sent **ONLY after `0x12` matches saved peer!** |
-| **`0x14`** | **`RECONNECT_RESPONDER_CONFIRM`** *(V2)* | `RESPONDER → INITIATOR` | `LKPR-SESSION-V1` auth-control — `LP(responder_cap_list) \|\| LP(responder_confirm_sig)` |
+| `0x01` | `PAIR_INIT` | `SCANNER → ISSUER` | `LKPR-PAIR-V1` auth-control: `LP(invitation_id) \|\| LP(scanner_nonce)` |
+| `0x02` | `PAIR_ISSUER_HELLO` | `ISSUER → SCANNER` | `LKPR-PAIR-V1` auth-control: `LP(issuer_spki_der) \|\| LP(issuer_nonce) \|\| LP(issuer_early_sig) \|\| LP(issuer_display_label)` |
+| `0x03` | `PAIR_SCANNER_PROOF` | `SCANNER → ISSUER` | `LKPR-PAIR-V1` auth-control: `LP(scanner_spki_der) \|\| LP(scanner_full_sig) \|\| LP(qr_tag) \|\| LP(scanner_display_label)` |
+| **`0x04`** | **`PAIR_ISSUER_PROOF`** *(v2, `CA-15`)* | `ISSUER → SCANNER` | `LKPR-PAIR-V1` auth-control: **`LP(issuer_full_sig_v2) \|\| LP(flow_b_rendezvous_token)`** (`flow_b_rendezvous_token` = exact **16 B CSPRNG**, NOT derived from `T`!) |
+| **`0x05`** | **`PAIR_CONSENT`** *(v2, `CA-15`)* | Both (once each) | `LKPR-PAIR-V1` auth-control (NOT app data): `LP(granted_cap_list) \|\| LP(consent_sig_v2)` (binds `flow_b_rendezvous_token`!) |
+| `0x06` | `PAIR_ABORT` | Both (terminal, unsigned) | Any state (never mutates DB; `event.peerId == activeAttempt.peerId`; codes `0x0001`–`0x0008`) |
+| `0x07` | `PAIR_ACTIVE_COMMIT_ACK` | Both (once each) | `LKPR-PAIR-V1` auth-control (post-local-commit & uncancelled) |
+| `0x11` | `RECONNECT_HELLO` *(V2)* | `INITIATOR → RESPONDER` | `LKPR-SESSION-V1` auth-control: `LP(initiator_nonce)` only (0 static IDs, 0 `pairing_hash`) |
+| `0x12` | `RECONNECT_RESPONDER_PROOF` *(V2)* | `RESPONDER → INITIATOR` | `LKPR-SESSION-V1` auth-control: `LP(responder_spki_der) \|\| LP(responder_nonce) \|\| LP(resp_chal_sig)` (0 `pairing_hash`, 0 caps) |
+| `0x13` | `RECONNECT_INITIATOR_PROOF` *(V2)* | `INITIATOR → RESPONDER` | `LKPR-SESSION-V1` auth-control (sent only after `0x12` matches saved peer!) |
+| `0x14` | `RECONNECT_RESPONDER_CONFIRM` *(V2)* | `RESPONDER → INITIATOR` | `LKPR-SESSION-V1` auth-control: `LP(responder_cap_list) \|\| LP(responder_confirm_sig)` |
 
-- `0x06 PAIR_ABORT` reason codes: `0x0001` `USER_CANCELLED`, `0x0002` `TIMEOUT`, `0x0003` `PROTOCOL_ERROR`, `0x0004` `AUTH_OR_POLICY_REJECTED` (unified generic incl. DB fail), `0x0005` `INVITATION_UNAVAILABLE`, `0x0006` `ROLE_MISMATCH`, `0x0007` `TOKEN_UNAVAILABLE`, `0x0008` `RATE_LIMITED`.
-- `0x07 PAIR_ACTIVE_COMMIT_ACK`: `LP(commit_ack_sig)` signing `LP("PROJECTLINK-PAIR-V1-COMMIT-ACK") || LP(uint16_be(0x0001)) || LP("ROLE:<ISSUER|SCANNER>") || LP(T) || LP(flow_a_channel_binding)`.
-
-### 4.6 Reproducible Binary Golden Test Vectors (`CHT-09`, `CHT-12`, `CA-02`, `CA-07`, `CA-11`)
+### 4.6 Reproducible Binary Golden Test Vectors (`CHT-09`, `CHT-12`, `CA-07`, `CA-11`, `CA-15`)
 
 > **Provenance:** Computed with **Python 3.15.0** stdlib (`hashlib`, `hmac`, `struct`) using synthetic test-only placeholder inputs. **Kotlin & C#/.NET execution is FUTURE work.**
 
-- **Valid `cap_list`:** `empty` `0000` (2 B) | `single_ping_pong` `00010000000970696e675f706f6e67` (15 B) | `multi_sorted_parser_only` `00030000000e636c6970626f6172645f726561640000000966696c655f73656e640000000970696e675f706f6e67` (46 B, parser-only)
-- **Invalid `cap_list` (must reject):**
-  - `unsorted` (28 B): `00020000000970696e675f706f6e670000000966696c655f73656e64`
-  - `duplicate` (28 B): `00020000000970696e675f706f6e670000000970696e675f706f6e67`
-  - `invalid_ascii_upper` (15 B): `00010000000950696e675f506f6e67`
-  - `invalid_ascii_space` (15 B): `00010000000970696e6720706f6e67`
-  - `empty_key` (6 B): `000100000000`
-  - `unknown_cap` (18 B): `00010000000c73637265656e5f7368617265`
-  - `over_count_17` (121 B): `00110000000363303000000003633031000000036330320000000363303300000003633034000000036330350000000363303600000003633037000000036330380000000363303900000003633130000000036331310000000363313200000003633133000000036331340000000363313500000003633136`
-  - `over_key_len_33` (39 B): `000100000021616161616161616161616161616161616161616161616161616161616161616161`
-  - `truncated_lp` (11 B): `00010000000970696e675f`
-  - `trailing_bytes` (16 B): `00010000000970696e675f706f6e67ff`
-  - `u32_high_bit_len` (6 B): `000180000000`
-- **Synthetic Flow A inputs (`version = 0x0001`):** `invitation_id` `0102030405060708090a0b0c0d0e0f10`, `endpoint_tag` `1112131415161718191a1b1c1d1e1f20`, `channel_binding` `0xAA×32`, `issuer_spki_sha256` `0x11×32`, `scanner_spki_sha256` `0x22×32`, `issuer_nonce` `0x33×32`, `scanner_nonce` `0x44×32`, `qr_secret` `0x55×32`.
+- **Valid `cap_list`:** `empty` `0000` (2 B) | `single_ping_pong` `00010000000970696e675f706f6e67` (15 B) | `multi_sorted_parser_only` `00030000000e636c6970626f6172645f726561640000000966696c655f73656e640000000970696e675f706f6e67` (46 B)
+- **Invalid `cap_list` (must reject):** `unsorted` `00020000000970696e675f706f6e670000000966696c655f73656e64` | `duplicate` `00020000000970696e675f706f6e670000000970696e675f706f6e67` | `upper` `00010000000950696e675f506f6e67` | `space` `00010000000970696e6720706f6e67` | `empty_key` `000100000000` | `unknown` `00010000000c73637265656e5f7368617265` | `over_count_17` (121 B) `00110000000363303000000003633031000000036330320000000363303300000003633034000000036330350000000363303600000003633037000000036330380000000363303900000003633130000000036331310000000363313200000003633133000000036331340000000363313500000003633136` | `over_key_len_33` (39 B) `000100000021616161616161616161616161616161616161616161616161616161616161616161` | `truncated_lp` `00010000000970696e675f` | `trailing_bytes` `00010000000970696e675f706f6e67ff` | `u32_high_bit` `000180000000`
+- **Synthetic Flow A inputs (`version = 0x0001`):** `invitation_id` `0102030405060708090a0b0c0d0e0f10`, `endpoint_tag` `1112131415161718191a1b1c1d1e1f20`, `channel_binding` `0xAA×32`, `issuer_spki_sha256` `0x11×32`, `scanner_spki_sha256` `0x22×32`, `issuer_nonce` `0x33×32`, `scanner_nonce` `0x44×32`, `qr_secret` `0x55×32`, **`flow_b_rendezvous_token` (synthetic 128-bit CSPRNG test placeholder, `CA-15`)** `a1b2c3d4e5f60718293a4b5c6d7e8f90`.
   - `RFC9266_LABEL` (24 B, no NUL): `4558504f525445522d4368616e6e656c2d42696e64696e67`
   - `SCHANNEL_LABEL` (`cbLabel = 25`, incl. NUL, Schannel struct only): `4558504f525445522d4368616e6e656c2d42696e64696e6700`
   - `E` (236 B): `67b7630445e10a4ed65c2425f905a84b6e15403b20dc1a86a454426c1bb25ebb`
   - `T` (307 B): `74b6148abf0fbec99250673f5b4027227cc3c8a7afed0c5c2fcac8105e1ed630`
   - `qr_tag` (82 B): `a01a293ea969c93f14b94584c6c8aef5c7336ccbc778373e00b5da19ece5ba4f`
   - `sas_digest` (63 B): `3a06255cdabb30607f1f4624a3ee2a87ff3aab21688844535ae7bfdfb5a80ee7` → `sas_80bit`: `3a06 255c dabb 3060 7f1f`
-  - `SHA-256(consent_scanner_input)` (108 B): `953270032542bdcc8cf4b11bae4886aefed0187d67a18b76029450a09554e1c2`
+  - **`FLOW_B_ADV` (`CA-15`, 37 B pure 7-bit ASCII):** `LKB1:a1b2c3d4e5f60718293a4b5c6d7e8f90`
+  - **`SHA-256(issuer_full_sig_input_v2)`** (`0x04` v2, binds `flow_b_rendezvous_token`, 118 B): `7a61e9e3def9c3b5dafe793a51a9ef2df119a20253fd70b9d5d381581e568c50`
+  - **`SHA-256(consent_scanner_input_v2)`** (`0x05` v2, `["ping_pong"]`, binds `flow_b_rendezvous_token`, 128 B): `95a6cb37902a119e6b8613be7864ea1998f85528aef7ccf4917a17b20db49efa`
   - `SHA-256(commit_ack_issuer_input)` (`0x07`, 127 B): `be6d42f198ab86a7aab56f139e592593b1249ffb72d37031d69f5c340325a297`
   - `SHA-256(commit_ack_scanner_input)` (`0x07`, 128 B): `1f786886161c06cb32475ef68b010527c3fb4b97db067d2edb6b5c54572114e4`
-  - `rendezvous_tag_b` (16 B): `56b6c57146532756b6e034a90ba0055e` (`"LKB1:56b6c57146532756b6e034a90ba0055e"`, 37 B ASCII)
 - **Synthetic `RECONNECT-V2` inputs (`version = 0x0002`, `rec_cb = 0xBB×32`, `init_spki = 0x22×32`, `resp_spki = 0x11×32`, `init_nonce = 0x66×32`, `resp_nonce = 0x77×32`, `CA-11`):**
   - `SHA-256(resp_chal_input)` (`0x12`, 147 B): `e22b08d328d28a2e85fc4bc09d26c911c6be79cd070adb333bfca50425020fff`
   - `R_v2` (268 B): `fe9358827128b399b55bd267f042b2f14082d55b85319fea398ce363ba98473b`
@@ -238,42 +208,46 @@ Header = **11 B**; max complete frame = **2,048 B** (`body_len <= 2,037`). Parse
 
 ---
 
-## 5. In-Memory Two-Stage QR Pairing (`F-02`, `F-07`, `F-11`, `F-12`, `CHT-13`, `CA-09`)
+## 5. In-Memory Two-Stage QR Pairing (`F-02`, `F-07`, `F-11`, `F-12`, `CHT-13`, `CA-09`, `CA-15`)
 
 **`PROPOSED — NOT YET SECURITY-APPROVED`** — *No persisted `PENDING` row.*
 
 ### 5.1 QR Payload, Invitation Consumption & Copied-QR Residual Risk (`CHT-13`, `CA-09`)
 
-- 98-byte payload (`version || invitation_id || issuer_spki_sha256 || qr_secret || endpoint_tag`) → Base64URL no padding (131 chars); `"LK1:" + hex(endpoint_tag)` (36 B ASCII, BLE check `P12`).
-- Timeouts: QR `120 s`; msg `30 s` (incl. `AWAIT_PEER_COMMIT_ACK`); consent `60 s`; pre-`0x03` idle `10 s`; outbound `0x07` drain `3 s`.
-- Pre-`0x03` noise, malformed `0x03`, invalid `qr_tag`, and valid `qr_tag` + invalid `scanner_full_sig` do **NOT** burn QR or zero Issuer's `qr_secret` (`IN_USE → UNUSED`, §9.1 limits). Valid `qr_tag` + valid `scanner_full_sig` **zeros Issuer's `qr_secret` immediately** (best-effort; GC/ZXing `String` caveat `F-12`). Post-Step-5 timeout/abort/cancel/disconnect, `FLOW_A_COMPLETE`, local cancel, or `120 s` expiry marks QR `CONSUMED`.
-- **Residual copied-QR availability risk (`CA-09`):** Gate 2 SAS does **NOT** prevent an attacker with a copied QR from racing the legitimate scanner and consuming `qr_secret` (DoS / forced QR reissue). Required UI copy: **`"Continue only if the phone you are physically pairing shows this exact code now."`** Mismatch offers immediate **Cancel & New QR**.
+98-byte payload (`version || invitation_id || issuer_spki_sha256 || qr_secret || endpoint_tag`) → Base64URL no padding (131 chars); `"LK1:" + hex(endpoint_tag)` (36 B ASCII, BLE check `P12`). Timeouts: QR `120 s`; msg `30 s`; consent `60 s`; pre-`0x03` idle `10 s`; outbound `0x07` drain `3 s`; Flow B rendezvous `30 s`. Pre-`0x03` noise, malformed `0x03`, invalid `qr_tag`, and valid `qr_tag` + invalid `scanner_full_sig` do **NOT** burn QR or zero Issuer's `qr_secret` (§9.1 limits). Valid `qr_tag` + valid `scanner_full_sig` **zeros Issuer's `qr_secret` immediately** (GC/ZXing `String` caveat `F-12`). Residual copied-QR risk (`CA-09`): Gate 2 SAS does **NOT** stop copied-QR DoS; required copy: **`"Continue only if the phone you are physically pairing shows this exact code now."`** + **Cancel & New QR**.
 
-### 5.2 Ordered `LKPR-PAIR-V1` Flow (Connection 1 — `0x01`–`0x07` auth-control only, ZERO app data)
+### 5.2 Ordered `LKPR-PAIR-V1` Flow & `flow_b_rendezvous_token` Binding (`CA-15`)
 
-Same ordered sequence as Rev 3.3.3 (`0x01 → 0x02 → Step 3 → 0x03 → Step 5 → 0x04 → Step 7 → Step 8 [3-gate SAS] → 0x05 [both] → Step 9 [COMMITTING_A → 0x07 → AWAIT_PEER_COMMIT_ACK → FLOW_A_COMPLETE → drain 0x07 → close_notify → EOF_CLOSE → disconnect Conn 1]`), with Step 9 cancellation backed by the durable `pending_trust_ops` journal (§6.4, `CA-13`).
+- `0x01 → 0x02 → Step 3 → 0x03` (Scanner zeros `qr_secret`) → Step 5 (Issuer verifies, zeros `qr_secret`, DB check).
+- **Step 6 — Generate & bind `flow_b_rendezvous_token` (`CA-15`, PROPOSED — NOT APPROVED):**
+  - Issuer generates **16 random bytes (128 bits)** from `SecureRandom` / CSPRNG.
+  - Signs **`issuer_full_sig_input_v2 = LP("PROJECTLINK-PAIR-V1-SIG") || LP(0x0001) || LP("ROLE:ISSUER") || LP("STAGE:FULL") || LP(T) || LP(flow_b_rendezvous_token)`**.
+  - Sends **`0x04 PAIR_ISSUER_PROOF`**: `LP(issuer_full_sig_v2) || LP(flow_b_rendezvous_token)` over encrypted TLS 1.3 Conn 1.
+- **Step 7 (Scanner):** Require `flow_b_rendezvous_token.size == 16` (missing/wrong length → reject `0x06(0x0003)` and abort!). Verify `issuer_full_sig_v2` over `T` **and** `flow_b_rendezvous_token`. Store token **in memory only** for the Flow B window.
+- **Step 8 — 3-Gate Confirmation & `0x05` v2:** Bind `LP(flow_b_rendezvous_token)` into **`consent_sig_input_v2 = LP("PROJECTLINK-PAIR-V1-CONSENT") || LP(0x0001) || LP("ROLE:<ISSUER|SCANNER>") || LP(T) || LP(flow_b_rendezvous_token) || LP(granted_cap_list)`** so **both** devices cryptographically confirm the exact same rendezvous token before writing `ACTIVE`.
+- **Step 9:** `COMMITTING_A` (`insertActivePeer`, backed by `pending_trust_ops` journal on cancel, §6.4) → `0x07` → `AWAIT_PEER_COMMIT_ACK` → `FLOW_A_COMPLETE` → drain `0x07` → `close_notify` → `EOF_CLOSE` → disconnect Conn 1 → enter Flow B (§7.5).
 
 ---
 
-## 6. Storage Contracts, Crash-Safe Cancellation Journal, Durable Revocation & Recovery
+## 6. Storage Contracts, Cancellation States & Exact Journal Transactions (`CA-13`, `CA-17`)
 
-**`PROPOSED — NOT YET IMPLEMENTED`** *(`U-5` **HARD BLOCKER** for pairing implementation! Existing schema v1 has `local_device_identity` and `trusted_peers` only; **`pending_trust_ops` is a proposed Schema v2 migration — NOT implemented!**)*
+**`PROPOSED — NOT YET IMPLEMENTED`** *(`U-5` **HARD BLOCKER**! Existing schema v1 has `local_device_identity` and `trusted_peers` only; **`pending_trust_ops` is a proposed Schema v2 migration — NOT implemented!**)*
 
 ### 6.1 `insertActivePeer` (`CHT-08`)
 
-Single-writer off-main-thread executor (`BEGIN IMMEDIATE`; existing `SqliteTrustedDeviceStore.kt` uses `db.beginTransaction()` inside `synchronized(writeLock)`). Validate canonical P-256 SPKI, derive `fp` and `device_id = "dev_" + fp` locally, require 32 B `pairing_hash`, local-only `capabilities_json` (`'{}'` or `'{"ping_pong":true}'`). Query both `public_key_fingerprint` and `device_id`; mismatch → roll back + `DatabaseError`; existing `ACTIVE`/`REVOKED`/`PENDING` → typed conflict; else `INSERT OR IGNORE ... 'ACTIVE'`, require `changes() == 1`. Zero `INSERT OR REPLACE`. Schema v1 stores **local grant only**.
+Single-writer off-main-thread executor (`BEGIN IMMEDIATE`; note existing `SqliteTrustedDeviceStore.kt` uses `db.beginTransaction()` inside `synchronized(writeLock)`). Validate canonical P-256 SPKI, derive `fp` and `device_id = "dev_" + fp` locally, require 32 B `pairing_hash`, local-only `capabilities_json` (`'{}'` or `'{"ping_pong":true}'`). Check both `public_key_fingerprint` and `device_id`; mismatch → roll back + `DatabaseError`; existing `ACTIVE`/`REVOKED`/`PENDING` → typed conflict; else `INSERT OR IGNORE ... 'ACTIVE'`, require `changes() == 1`. Zero `INSERT OR REPLACE`.
 
-### 6.2 Proposed Durable Operation Journal (`pending_trust_ops` — Schema v2 Proposal, `CA-13`)
+### 6.2 Proposed Durable Journal (`pending_trust_ops` — Schema v2 Proposal, `CA-13`, `CA-17`)
 
-*Because an in-memory gate / `sessionGeneration` counter does **NOT** survive process death, durable crash-safe recovery requires persistent intent state:*
 ```sql
 -- PROPOSED SCHEMA v2 ONLY — NOT IMPLEMENTED, NO MIGRATION CREATED (`U-5`)
+-- UNIQUE(public_key_fingerprint) guarantees at most ONE pending journal row per peer!
 CREATE TABLE pending_trust_ops (
     op_id                  TEXT PRIMARY KEY NOT NULL,
     op_type                TEXT NOT NULL CHECK (op_type IN ('CANCEL_PAIRING', 'FORGET_PEER', 'REVOKE_PEER')),
-    public_key_fingerprint TEXT NOT NULL CHECK (length(public_key_fingerprint) = 64 AND public_key_fingerprint NOT GLOB '*[^0-9a-f]*'),
+    public_key_fingerprint TEXT NOT NULL UNIQUE CHECK (length(public_key_fingerprint) = 64 AND public_key_fingerprint NOT GLOB '*[^0-9a-f]*'),
     device_id              TEXT NOT NULL CHECK (device_id = 'dev_' || public_key_fingerprint),
-    pairing_hash           BLOB,              -- exact 32 B required for CANCEL_PAIRING
+    pairing_hash           BLOB,              -- exact 32 B required for CANCEL_PAIRING; NULL allowed for FORGET/REVOKE
     revoked_reason         TEXT,              -- required for REVOKE_PEER
     requested_at_epoch_ms  INTEGER NOT NULL CHECK (requested_at_epoch_ms >= 0),
     state                  TEXT NOT NULL CHECK (state IN ('PENDING_CLEANUP', 'CLEANUP_IN_PROGRESS')),
@@ -281,154 +255,113 @@ CREATE TABLE pending_trust_ops (
     CHECK (op_type != 'REVOKE_PEER' OR revoked_reason IS NOT NULL)
 );
 ```
-- **Mandatory startup recovery gate (runs BEFORE any Nearby/Flow B/Flow C!):** Query `SELECT * FROM pending_trust_ops`. If **any** row exists, immediately **fail closed** for that `public_key_fingerprint` (block Flow B/C, zero caps), display blocking recovery banner (*"On this phone, an interrupted [Cancel / Forget / Revoke] for [device] did not finish before the app closed. It is blocked until completed. Tap Retry Cleanup on this phone."*), and retry atomically until cleared.
+- **Single-row precedence per peer (`CA-17`):** `REVOKE_PEER` > `FORGET_PEER` > `CANCEL_PAIRING`.
+  - Same `op_type` requested again → idempotent reuse/retry of existing row (never duplicates!).
+  - Higher-precedence op arrives while lower-precedence row exists → atomically upgrade row in-place inside TX 1 (`BEGIN IMMEDIATE`).
+  - Lower-precedence op arrives while `REVOKE_PEER` row exists → reject (`OperationBlocked`).
+- **Startup recovery gate (runs BEFORE any Nearby/Flow B/Flow C!):** `SELECT * FROM pending_trust_ops ORDER BY requested_at_epoch_ms ASC`. Any row found **immediately fails closed** for that peer (zero caps, Flow B/C blocked), surfaces blocking UI naming this phone & the exact `op_type`, and executes matching **TX 2** (§6.3 / §6.4).
 
-### 6.3 Durable-First `forgetActivePeer` & `revokePeer` (`CA-06`, `CA-13`)
+### 6.3 Exact Separate Transaction Boundaries: TX 1 vs. TX 2 (`CA-06`, `CA-13`, `CA-17`)
 
-**7-step durable-first sequence (never waits indefinitely on in-flight work before DB commit!):**
-1. Close in-memory per-peer gate (`CLOSING`), bump `sessionGeneration++`, clear effective caps, reject new/stale ops.
-2. **Persist durable intent + target DB change IMMEDIATELY (`BEGIN IMMEDIATE`, single-writer executor):**
-   - `forgetActivePeer`: `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'ACTIVE'` (refuse `REVOKED`/`PENDING`; require `changes() == 1`; remove matching `pending_trust_ops` row in same transaction if present).
-   - `revokePeer`: `UPDATE trusted_peers SET status = 'REVOKED', revoked_at_epoch_ms = ?1, revoked_reason = ?2, capabilities_json = '{}' WHERE public_key_fingerprint = ?3 AND status != 'REVOKED'` (preserve tombstone + 32 B `pairing_hash`).
-3. **Only after** durable DB commit succeeds: cancel/await remaining cancellable in-flight work (bounded 5 s) and disconnect transport. *(Irreversible OS/network side effects already dispatched cannot be undone.)*
-- **Crash & failure honesty (`CA-06`, `CA-13`):**
-  - **DB fail:** Never claim durable success; keep in-memory gate fail-closed; prompt *"On this phone, Forget/Revoke [device] has not been saved yet — restarting may restore it. Tap Retry."*
-  - **Process dies after in-memory gate closes, BEFORE DB transaction (or intent row) commits:** An in-memory gate does **NOT** survive process death — on restart the peer **still appears `ACTIVE`** with **no** false claim of completed Forget/Revoke; user must tap Forget/Revoke again!
-  - **Process dies after `pending_trust_ops` intent commits, BEFORE target DB change commits:** Startup gate (§6.2) **automatically fails closed** — the old `ACTIVE` row **never** silently becomes usable!
-  - **Process dies after target DB commit, BEFORE cancel/disconnect finishes:** Durable Forget/Revoke **survived restart**; transport drops on exit; future Flow C rejects (`0x06(0x0004)`).
-  - **In-flight op hangs:** DB already committed; transport torn down after 5 s bound.
-  - **Repeated calls:** Idempotent (`NotFound` on repeated Forget; `ConflictRevokedExists` on repeated Revoke).
-- **Legacy `PENDING` cleanup** (`deletePendingPeer`): explicit user confirmation (`DELETE ... WHERE public_key_fingerprint = ?1 AND status = 'PENDING'`).
+> **Atomicity rule (explicit!):** **TX 1** (intent INSERT/upgrade) and **TX 2** (target-row operation + journal DELETE) are **TWO SEPARATE SQLite transactions** — **never** claim atomicity across TX 1 and TX 2. **Inside TX 2 itself**, the `trusted_peers` change **and** `DELETE FROM pending_trust_ops WHERE op_id = ?` execute in **one single atomic `BEGIN IMMEDIATE` transaction** (both commit or both roll back!). **Durable success is reported ONLY after TX 2 commits.**
 
-### 6.4 Crash-Safe Cancellation Protocol — All 7 Stages & 6 Points (`CA-01`, `CA-13`, `CA-10`)
+**TX 1 — Intent INSERT / Precedence Upgrade (`BEGIN IMMEDIATE`):**
+Check `SELECT op_id, op_type FROM pending_trust_ops WHERE public_key_fingerprint = ?1 LIMIT 1`. If absent → `INSERT` with `state = 'PENDING_CLEANUP'`. If lower precedence → `UPDATE` row to higher `op_type`, updating `revoked_reason`/`pairing_hash` and `state = 'PENDING_CLEANUP'`. If same `op_type` → keep existing row. If higher precedence → roll back & return `OperationBlocked`. `COMMIT`.
 
-Single-threaded off-main-thread actor: `ACTIVE_ATTEMPT → COMMITTING_A → AWAIT_PEER_COMMIT_ACK → FLOW_A_COMPLETE | CANCELLING_A | TERMINATED`.
+**TX 2 — Atomic Execution + Journal Removal (`BEGIN IMMEDIATE`, one per `op_type`):**
 
-**7 explicit lifecycle stages:** (1) Cancellation requested in UI → (2) Accepted by actor (gate closed, `sessionGeneration++`, clear caps, suppress unsent `0x07`) → (3) Durable `CANCEL_PAIRING` intent written to `pending_trust_ops` *(points 2/3/4/5)* → (4) Local DB cleanup started (`CLEANUP_IN_PROGRESS`, attempt-scoped SQL below) → (5) Cleanup **and** journal removal committed atomically → (6) Cancellation acknowledged to user → (7) Process-death restart gate (§6.2) if interrupted between Stages 3 and 5.
+| `op_type` | Precondition Check on `trusted_peers` | Action Inside TX 2 (Atomic with `DELETE FROM pending_trust_ops WHERE op_id = ?`) | Missing / `REVOKED` Result |
+| --- | --- | --- | --- |
+| **`CANCEL_PAIRING`** | Query by `public_key_fingerprint` | If `device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND device_id = ?2 AND pairing_hash = ?3 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row. | **Missing or different `pairing_hash`:** leave `trusted_peers` untouched, delete journal row (idempotent). **`REVOKED`:** preserve tombstone, delete journal row, show *"This device is revoked on this phone."* |
+| **`FORGET_PEER`** | Query by `public_key_fingerprint` | If `status = 'ACTIVE'` → `DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'ACTIVE'` (require `changes() == 1`) + delete journal row. | **Missing:** delete journal row (`NotFound`/idempotent). **`REVOKED` or `PENDING`:** refuse delete (preserve tombstone/legacy), delete `FORGET_PEER` journal row, return `OperationBlocked`. |
+| **`REVOKE_PEER`** | Query by `public_key_fingerprint` | If `status != 'REVOKED'` (`ACTIVE`/`PENDING`) → `UPDATE trusted_peers SET status = 'REVOKED', revoked_at_epoch_ms = ?1, revoked_reason = ?2, capabilities_json = '{}' WHERE public_key_fingerprint = ?3 AND status != 'REVOKED'` (require `changes() == 1`) + delete journal row. | **Already `REVOKED`:** preserve tombstone/timestamp/reason, delete journal row (`ConflictRevokedExists`). **Missing:** delete journal row (`NotFound`, no tombstone fabricated). |
 
-**Attempt-scoped cleanup SQL (NEVER unconditional `DELETE`!):**
-```sql
-DELETE FROM trusted_peers
- WHERE public_key_fingerprint = ?1
-   AND device_id = ?2
-   AND pairing_hash = ?3
-   AND status = 'ACTIVE';
-```
-*(Never deletes a pre-existing row, another pairing attempt, or a `REVOKED` tombstone!)*
+- **Legacy `PENDING` cleanup** (`deletePendingPeer`): explicit user confirmation (`DELETE FROM trusted_peers WHERE public_key_fingerprint = ?1 AND status = 'PENDING'`).
+- **Durable-first ordering (`CA-06`):** Close in-memory gate → `sessionGeneration++` → clear caps → reject new/stale ops → **TX 1 + TX 2 immediately (WITHOUT waiting indefinitely for in-flight work!)** → only *after* TX 2 commits, cancel/await remaining cancellable in-flight work (5 s bound) & disconnect transport. *(Irreversible OS/network side effects already dispatched cannot be undone.)*
 
-| # | Cancellation Point | Behavior | Local DB / Restart Result | `0x07` Sent? |
-| ---: | --- | --- | --- | --- |
-| 1 | Before `COMMITTING_A` | Zero `qr_secret`, `0x06(0x0001)` → `TERMINATED` | No row | **NO** |
-| 2 | During `COMMITTING_A` | `cancelRequested = true`, await DB: fail → `0x06(0x0004)`; success → Stage 3–6 journaled cleanup + `0x06(0x0001)` | Removed cleanly or blocked on startup | **NO** |
-| 3 | After commit, before `0x07` | Stage 2–6 journaled cleanup + `0x06(0x0001)` | Removed cleanly or blocked on startup | **NO** |
-| 4 | After `0x07` sent (`AWAIT_PEER_COMMIT_ACK`) | Stage 2–6 journaled cleanup + `0x06(0x0001)` (best effort), close Conn 1 | Removed cleanly or blocked on startup | Already sent |
-| 5 | Racing with peer `0x07` | Actor serializes deterministically: `Cancel` first → `CANCELLING_A` wins (cleanup); valid `0x07` first → `FLOW_A_COMPLETE` wins (offer Forget/Revoke) | Deterministic | Per winner |
-| 6 | After `FLOW_A_COMPLETE` | Cannot cancel retroactively — offer **`Forget [device]`** or **`Revoke [device]`** on this phone | `ACTIVE` until Forget/Revoke | Exchanged |
+### 6.4 Distinct Cancellation States & Crash/Restart Matrix (`CA-01`, `CA-13`, `CA-17`)
 
-- **Hard honesty gap (`CA-13`):** If the process dies **after `insertActivePeer` commits AND before the user taps Cancel OR before the `CANCEL_PAIRING` intent row commits**, the unpersisted intent is lost — after restart the device appears `ACTIVE` until explicit Forget/Revoke. *(Never claim otherwise!)*
-- **Distributed-state honesty (`CA-01`, `CA-10`):** Show when peer may have committed: *"On this phone, pairing was cancelled and [device] was removed. On the other phone, [this device] may still be saved as paired — open the other phone and tap Forget [this device] before starting a new QR pairing."*
+**4 explicit cancellation states (NEVER tell the user Cancel succeeded before State 4!):**
+1. **`CANCEL_REQUESTED_UI`:** User tapped Cancel; enqueued to actor, **not yet persisted**. UI: *"Cancelling pairing… do not close app yet."*
+2. **`CANCEL_PENDING_PERSISTENCE`:** Actor received Cancel, closed in-memory gate (`sessionGeneration++`, cleared caps, suppressed unsent `0x07`), **TX 1 not yet committed**. UI: *"Saving cancellation… do not close app yet."*
+3. **`CANCEL_DURABLY_ACCEPTED`:** **TX 1 committed** (`pending_trust_ops` row on disk). Crash-safe from here onward! UI: *"Removing saved pairing…"* (still **NOT** completed!).
+4. **`CANCEL_COMPLETED`:** **TX 2 committed** (attempt-scoped `trusted_peers` delete + journal delete atomic!). **ONLY NOW** show: *"On this phone, pairing was cancelled and [device] was removed."* (+ peer reminder if point 4/5: *"On the other phone, [this device] may still be saved — open the other phone and tap Forget [this device]."*).
 
-### 6.5 Device-Specific Asymmetric Recovery (`CA-10`, `CA-13`)
+| Crash Boundary | Persisted State on Disk | Behavior on Next Startup |
+| --- | --- | --- |
+| After UI tap, before actor accepts (State 1) | `ACTIVE` row (if already committed), **no journal row** | Unavoidable crash limitation: peer appears `ACTIVE`; **no** false cancel claim; user must tap Forget/Revoke again. |
+| After actor accepts, before TX 1 commits (State 2) | `ACTIVE` row (if already committed), **no journal row** | Same unavoidable limitation (in-memory gate lost on process death); user must tap Forget/Revoke again. |
+| After TX 1 commits, before TX 2 starts (State 3) | `ACTIVE` row + **`pending_trust_ops` row (`PENDING_CLEANUP`)** | Startup gate **automatically fails closed**, blocks Flow B/C, prompts Retry Cleanup executing TX 2! |
+| During TX 2 (uncommitted) | SQLite rolls back TX 2 → `ACTIVE` row + `pending_trust_ops` row remain | Same fail-closed startup recovery executing TX 2! |
+| After TX 2 commits, before user confirmation (State 4) | Target change committed, **no journal row** | Durable cancel/Forget/Revoke **survived restart**; Flow C rejects (`0x06(0x0004)`). |
 
-| Scenario | Phone A DB | Phone B DB | Required Action on Phone A | Required Action on Phone B | Fresh QR? |
-| --- | --- | --- | --- | --- | --- |
-| **A forgot B; B still has A** | None | `ACTIVE` | Wait or show fresh QR after B clears. | *"On this phone (B), [A] is still saved. Tap Forget [A] on this phone before pairing again."* | Yes |
-| **A cancelled (pt 4/5); B committed** | None | `ACTIVE` | *"On this phone (A), pairing was cancelled and [B] was removed."* | *"On this phone (B), the saved record for [A] was not completed on the other phone. Tap Forget [A] on this phone."* | Yes |
-| **A crashed w/ `pending_trust_ops` row** | `ACTIVE` + **journal row** | Unknown/`ACTIVE` | **Blocked on startup:** *"On this phone (A), interrupted [Cancel/Forget/Revoke] for [B] did not finish. Tap Retry Cleanup on this phone."* | *"On the other phone (B), [A] may still be saved — tap Forget [A] if listed."* | Yes |
-| **B is `REVOKED` on A** | `REVOKED` tombstone | `ACTIVE`/None | Tombstone preserved (Forget blocked). | Flow C fails (`0x06(0x0004)`); may tap Forget [A] on B. | Blocked while `REVOKED` |
+### 6.5 Device-Specific Asymmetric Recovery (`CA-10`, `CA-13`, `CA-17`)
+
+All 4 rows from Rev 3.3.4 preserved (`A forgot B`, `A cancelled pt 4/5 & B committed`, `A crashed w/ pending_trust_ops row`, `B is REVOKED on A`) with explicit `"On this phone (A)..."` / `"On the other phone (B)..."` wording.
 
 ---
 
-## 7. Rendezvous, Staged `RECONNECT-V2`, Disconnect Ordering & RFC 9266 Lifetime
+## 7. Rendezvous, Staged `RECONNECT-V2`, Privacy & RFC 9266 Lifetime
 
 **`PROPOSED — NOT YET SECURITY-APPROVED`**
 
-### 7.1 Flows A, B, and C Summary (`CA-02`, `CA-03`, `CA-11`)
+### 7.1 Flows A, B, and C Summary (`CA-02`, `CA-03`, `CA-11`, `CA-15`)
 
-| Flow | Upper-Layer Protocol | Carrier | Rendezvous Metadata | Adv / TLS Server | Disc / TLS Client | Auth-Control Messages |
+| Flow | Protocol | Carrier | Discovery Metadata | Adv / TLS Server | Disc / TLS Client | Auth-Control |
 | --- | --- | --- | --- | --- | --- | --- |
-| **A. QR pairing** | `LKPR-PAIR-V1` (0 app data) | Conn 1 (closed post-`0x07`) | `"LK1:" + hex(endpoint_tag)` (36 B) | QR Issuer | QR Scanner | `0x01`–`0x05` → DB → `0x07` |
-| **B. Post-pair session** | `LKPR-SESSION-V1` (1 auth + app session) | Fresh Conn 1b | `"LKB1:" + hex(rendezvous_tag_b)` (37 B) | Flow A Issuer | Flow A Scanner | **`0x11`–`0x14`** → app ops → close |
-| **C. Later reconnect** | `LKPR-SESSION-V1` (1 auth + app session) | Fresh Conn 2 | `"LINK-Rcv-" + random_8_hex` (17 B) | User: **Ready to Receive** | User: **Connect to [device]** | **`0x11`–`0x14`** → app ops → close |
+| **A. QR pairing** | `LKPR-PAIR-V1` (0 app data) | Conn 1 | `"LK1:" + hex(endpoint_tag)` (36 B) | QR Issuer | QR Scanner | `0x01`–`0x05` → DB → `0x07` |
+| **B. Post-pair** | `LKPR-SESSION-V1` | Fresh Conn 1b | **`"LKB1:" + hex(flow_b_rendezvous_token)` (37 B, CSPRNG!)** | Flow A Issuer | Flow A Scanner | `0x11`–`0x14` → app ops → close |
+| **C. Reconnect** | `LKPR-SESSION-V1` | Fresh Conn 2 | `"LINK-Rcv-" + random_8_hex` (17 B) | User: **Ready to Receive** | User: **Connect to [device]** | `0x11`–`0x14` → app ops → close |
 
-### 7.2 Actor Serialization, ACK Drain, `0x06` Table & Terminal Precedence (`CA-05`)
+### 7.2 Actor Serialization, ACK Drain, `0x06` & Terminal Precedence (`CA-05`)
 
-All Nearby callbacks & UI actions enqueue sequentially into one single-threaded state actor. Outbound `0x07` drains until `PayloadTransferUpdate.Status.SUCCESS` (or `FAILURE`/`CANCELED` or **`3 s`**) before `close_notify` → `EOF_CLOSE` → `disconnectFromEndpoint`. Inbound `onDisconnected` marks `transportClosed = true`, drains already-enqueued bounded frames (max **4 frames / 8 KB**), then finalizes terminal state. Precedence: **`REVOKED` > `FORGOTTEN` > `CANCELLED` > `ABORTED (0x06)` > `PROTOCOL_ERROR` > `TIMEOUT` > `DISCONNECTED` > `FLOW_A_COMPLETE`**. `0x06` (scoped to `event.peerId == activeAttempt.peerId`, never mutates DB) handled in every state identically to Rev 3.3.3.
+Unchanged from Rev 3.3.4 (all callbacks & UI actions serialized; `0x07` `SUCCESS`/3 s drain; bounded `onDisconnected` drain ≤4 frames / 8 KB; precedence `REVOKED > FORGOTTEN > CANCELLED > ABORTED (0x06) > PROTOCOL_ERROR > TIMEOUT > DISCONNECTED > FLOW_A_COMPLETE`; `0x06` in every state).
 
-### 7.3 Staged Privacy-Preserving `RECONNECT-V2` Protocol (`CA-11`, `F-08` stays OPEN)
+### 7.3 Staged `RECONNECT-V2` & Corrected Responder SPKI Privacy (`CA-11`, `CA-16`, `F-08` OPEN)
 
-> **Security property achieved:** A fake or unauthenticated Nearby candidate acting as TLS server **NEVER** receives `initiator_spki_sha256`, `initiator_spki_der`, `original_pairing_hash`, or `initiator_cap_list`!
-> **Why `T` / `pairing_hash` is NOT used as a lookup secret:** `T` is a transcript hash, not a dedicated secret PRF key — do not invent a hidden secret! A future Schema v2 `lookup_secret` (derived via `HKDF-SHA-256` during Flow A) is noted below as an optional future enhancement.
+Exact 4-message sequence (`0x11` 32 B nonce only → `0x12` `responder_spki_der` + `responder_nonce` + `resp_chal_sig` → Initiator verifies saved peer → `0x13` `original_pairing_hash` + `initiator_spki_der` + `initiator_cap_list` + `initiator_sig` → `0x14` `responder_cap_list` + `responder_confirm_sig`) unchanged from Rev 3.3.4.
 
-1. **`0x11 RECONNECT_HELLO` (`INITIATOR → RESPONDER`) — ZERO static IDs, ZERO `pairing_hash`!**
-   ```text
-   0x11 body = LP(initiator_nonce)    // exact 32 random CSPRNG bytes ONLY
-   ```
-   *(Fake Responder learns only 32 random bytes!)*
-2. **`0x12 RECONNECT_RESPONDER_PROOF` (`RESPONDER → INITIATOR`) — Responder proves saved P-256 key FIRST (no `pairing_hash`, no caps!):**
-   ```text
-   resp_chal_input =
-       LP("PROJECTLINK-RECONNECT-V2-RESP")
-       || LP(uint16_be(0x0002))
-       || LP(channel_binding)          // fresh exporter_B or exporter_C of this TLS 1.3 conn
-       || LP(initiator_nonce)          // 32 B
-       || LP(responder_nonce)          // 32 B CSPRNG
-   0x12 body = LP(responder_spki_der) || LP(responder_nonce) || LP(resp_chal_sig)
-   ```
-   - *Honest Responder-side privacy caveat:* A passive fake Initiator connecting while Responder is in *Ready to Receive* learns Responder's public `responder_spki_der` (still NOT `pairing_hash`, NOT caps, NOT any peer ID). Hiding Responder's SPKI too would require a future Schema v2 pairwise `lookup_secret` derived in Flow A (`U-5`).
-3. **Initiator strict verification gate (BEFORE sending `0x13`!):**
-   - Validate canonical uncompressed P-256 `responder_spki_der`.
-   - Compute `SHA-256(responder_spki_der)` and compare **constant-time** against the **exact expected locally saved peer** (`ACTIVE`, not `REVOKED`/`PENDING`).
-   - Verify `resp_chal_sig` with the saved public key over `resp_chal_input`.
-   - **On ANY failure:** Send `0x06(0x0004)`, close TLS immediately, add `endpointId` to bounded per-attempt **failed-candidate denylist** — **zero Initiator identifiers, `pairing_hash`, or caps ever leave the device!**
-4. **`0x13 RECONNECT_INITIATOR_PROOF` (`INITIATOR → RESPONDER`) — sent ONLY after Step 3 passes!**
-   ```text
-   R_v2 = SHA-256(
-       LP("PROJECTLINK-RECONNECT-V2-FULL") || LP(uint16_be(0x0002)) || LP("RECONNECT")
-       || LP(channel_binding) || LP(original_pairing_hash)
-       || LP(initiator_spki_sha256) || LP(responder_spki_sha256)
-       || LP(initiator_nonce) || LP(responder_nonce)
-   )
-   initiator_sig_input = LP("PROJECTLINK-RECONNECT-V2-SIG") || LP(uint16_be(0x0002)) || LP("ROLE:INITIATOR") || LP(R_v2) || LP(initiator_cap_list)
-   0x13 body = LP(original_pairing_hash) || LP(initiator_spki_der) || LP(initiator_cap_list) || LP(initiator_sig)
-   ```
-5. **Responder verification:** Validate `initiator_spki_der`; check local DB row is `ACTIVE` (not `REVOKED`/`PENDING`), key matches, `pairing_hash == original_pairing_hash`; verify `initiator_sig` over `R_v2`. Failure → `0x06(0x0004)` + close.
-6. **`0x14 RECONNECT_RESPONDER_CONFIRM` (`RESPONDER → INITIATOR`) — directional grant + final binding!**
-   ```text
-   responder_confirm_input = LP("PROJECTLINK-RECONNECT-V2-SIG") || LP(uint16_be(0x0002)) || LP("ROLE:RESPONDER") || LP(R_v2) || LP(responder_cap_list)
-   0x14 body = LP(responder_cap_list) || LP(responder_confirm_sig)
-   ```
+> **Corrected Responder SPKI Privacy Assessment (`CA-16` — `F-08` stays OPEN):**
+> - `responder_spki_der` is **public-key material** (not a private secret), **and its SHA-256 hash IS a stable pseudonymous device identifier and the exact basis for locally derived `device_id` (`"dev_" + 64 lowercase hex`)!**
+> - Therefore, an unauthenticated nearby fake Initiator connecting during Flow C *Ready to Receive* **CAN correlate repeated appearances of the same Responder across time/locations** (though it does *not* automatically reveal real-world owner identity).
+> - This is a **distinct privacy risk** from disclosing Initiator identity (which `RECONNECT-V2` protects!).
+> - **v1 residual-risk assessment & mandatory mitigations:** Acceptable only as an **explicitly documented residual risk** when user-initiated with:
+>   1. **Mandatory Ready-to-Receive privacy warning:** *"While waiting, a nearby device that connects can recognize this phone's anonymous LINK ID — do not leave Ready to Receive open in untrusted public spaces."*
+>   2. **Short `60 s` advertising window**, auto-stop on timeout/connect/cancel.
+>   3. **Bounded unauthenticated incoming attempts** (e.g., max **3** failed unauthenticated attempts / 60 s → auto-stop advertising; tentative under `U-6`).
+> - **Future mitigation (NOT implemented, `U-5`):** Hiding Responder's SPKI prior to client auth requires a dedicated **Schema v2 pairwise `lookup_secret`** (derived via `HKDF-SHA-256` from a fresh CSPRNG secret exchanged inside encrypted Conn 1, stored per peer, rotated/erased on Forget/Revoke, allowing an HMAC probe in `0x11`).
 
 ### 7.4 Directional Send Restriction & 5-Point Local Authorization (`F-10`, `CA-14`)
 
-- **Initiator** MUST NOT send any application request/data until `0x14` is received and verified.
-- **Responder** MUST NOT send any application request/data until `0x13` is verified **AND** `sendBytes` of `0x14` succeeded.
-- Every incoming app op passes all 5 local checks inside the peer's serial actor (current `sessionGeneration`, DB `ACTIVE`, fresh `RECONNECT-V2` sigs verified, op in **this device's** local grant, policy + user-presence satisfied).
+Initiator sends zero app requests/data until `0x14` verified; Responder until `0x13` verified **and** `0x14` `sendBytes` succeeded. Every incoming app op passes all 5 local checks inside the peer's serial actor.
 
-### 7.5 Nearby Rendezvous & Flow B / Flow C Spoofing Analysis (`CA-02`, `CA-11`)
+### 7.5 Flow B Rendezvous Lifecycle & Spoofing Analysis (`CA-02`, `CA-11`, `CA-15`, `CA-16`)
 
-- `P2P_POINT_TO_POINT`, service ID `dev.projectlink.nearby.v1`, 1 TLS 1.3 session per Nearby conn, `endpointId` ephemeral (never trusted/persisted), simultaneous adv+disc rejected for v1. Zero stable IDs, fingerprints, `pairing_hash`, caps, or private labels in pre-auth discovery metadata.
-- **Spoofing & multi-candidate analysis (`CA-11`):**
-  - *Malicious device copying visible `LKB1:` (Flow B):* Initiator connects, sends only 32 random bytes (`0x11`), checks `0x12`, **fails closed immediately with zero Initiator static identity or `pairing_hash` disclosed**, adds fake `endpointId` to bounded failed-candidate denylist, tries up to **max 3 distinct candidates** within the 30 s window!
-  - *Fake `LINK-Rcv-` advertiser / multiple candidates (Flow C, 60 s window):* Receiving phone shows an **ephemeral 4-digit visual hint** (CSPRNG per session, e.g., `"Ready to Receive — Hint: 4821"`) alongside `"LINK-Rcv-XXXXXXXX"` purely to help humans pick the candidate in a crowded room. **SECURITY LIMIT: the 4-digit hint is UX sorting ONLY — NOT authentication (a nearby attacker can copy it in real time).** Real authentication is `0x12` P-256 verification against the locally saved `public_key_fingerprint`. Any fake fails `0x12` with **zero Initiator identity leak**; failed `endpointId` is denylisted for that attempt so **Retry** / continued discovery connects to the genuine phone arriving later.
+- **Flow B `flow_b_rendezvous_token` comparison (`CA-15`):**
+  - *Selected (Option 1 — CSPRNG 128-bit token in `0x04`, bound in `0x04`/`0x05`):* Zero new `msg_type`, **zero secret derived from `T`**, zero persistent schema column, RAM-only 30 s window, single-use.
+  - *Rejected Option 2 (separate new `0x08` message after `0x07`):* Extra round trip & state machine complexity.
+  - *Deferred Option 3 (persistent Schema v2 pairwise `lookup_secret`):* Overkill for Flow B alone; evaluate if Flow C Responder SPKI hiding (`CA-16`) is required.
+- **Expiration & erasure (`CA-15`):** Erased from RAM immediately upon Flow B completion (`0x14` / `0x13`+`0x14` send), terminal failure (`0x06`, max 3 failed candidates), user cancel, `30 s` window expiry, or process exit (never written to SQLite or logs; never valid for Flow C).
+- **Malformed/copied token (`CA-15`):** Advertisements not matching exact 37-byte `"LKB1:" + 32 lowercase hex` are ignored. A visible `"LKB1:..."` token is **NOT authentication** and does **NOT prevent DoS** — fake copier fails `0x12` with zero Initiator disclosure, is denylisted for that attempt, and Scanner checks up to **max 3 distinct candidates** within 30 s.
+- **Flow C 4-digit visual hint (`CA-16`):** UX candidate sorting **ONLY** — does **NOT** authenticate the Responder!
 
 ### 7.6 RFC 9266 §4.1 Compliant Connection Lifetime (`CA-03`)
 
-One upper-layer protocol & at most **one** `tls-exporter` authentication-mechanism instance per TLS connection: `LKPR-PAIR-V1` (Conn 1: Flow A only, 0 app data, immediate close post-`0x07`) and `LKPR-SESSION-V1` (Conn 1b/2: `0x11`–`0x14` binding exporter **once** → app ops continue on same TLS conn → immediate `close_notify` + `EOF_CLOSE` + Nearby disconnect at session end). Re-authentication on an open TLS conn is forbidden.
+One upper-layer protocol & at most one `tls-exporter` auth-mechanism instance per TLS conn (`LKPR-PAIR-V1` Conn 1 vs. `LKPR-SESSION-V1` Conn 1b/2). Re-authentication on an open TLS conn is forbidden.
 
 ---
 
 ## 8. Preserved Storage Protections & Identity-Key Auth Policy
 
-Task 3.3B-2 invariants preserved (zero `INSERT OR REPLACE`; immutable `REVOKED` tombstones; 32 B `pairing_hash`; `noBackupFilesDir` + WAL + backup exclusions). `identity/AndroidKeystoreDeviceIdentityProvider.kt` line `105` uses `.setUserAuthenticationRequired(false)` (`U-7` awaiting review).
+Task 3.3B-2 invariants preserved (zero `INSERT OR REPLACE`; immutable `REVOKED` tombstones; 32 B `pairing_hash`; `noBackupFilesDir` + WAL + backup exclusions). `AndroidKeystoreDeviceIdentityProvider.kt` line `105` uses `.setUserAuthenticationRequired(false)` (`U-7` awaiting review).
 
 ---
 
 ## 9. Retry, Cooldown, Rate-Limiting Policy & Offline QR Library
 
-### 9.1 Proposed Pre-Verification Rate-Limiting Policy (`CHT-10`, `CHT-13`, `U-6` Tentative)
+### 9.1 Proposed Rate-Limiting Policy (`CHT-10`, `CHT-13`, `CA-16`, `U-6` Tentative)
 
-Per-endpoint: **3** / **60 s** → **30 s** cooldown (`0x06(0x0008)`). Global: **10** / **60 s** → **15 s** cool-off. Max concurrent slots: **1**. Pre-proof idle timeout: **10 s**. Malformed `0x03`, invalid `qr_tag`, and valid `qr_tag` + invalid `scanner_full_sig` do **NOT** burn QR or zero Issuer's `qr_secret`. Post-Step-5/reconnect cooldown: 3 fails → 60 s → 120 s → 240 s → 480 s → **900 s max**.
+Pairing pre-verification: **3** / **60 s** per endpoint → **30 s** cooldown (`0x06(0x0008)`); **10** / **60 s** global → **15 s** cool-off; max **1** concurrent slot; **10 s** pre-proof idle timeout. Malformed `0x03`, invalid `qr_tag`, and valid `qr_tag` + invalid `scanner_full_sig` do **NOT** burn QR or zero Issuer's `qr_secret`. Flow C *Ready to Receive*: **3** failed unauthenticated attempts / **60 s** → auto-stop advertising (`CA-16`, tentative). Post-Step-5/reconnect cooldown: 3 fails → 60 s → 120 s → 240 s → 480 s → **900 s max**.
 
 ### 9.2 Offline QR Library (`U-8`)
 
@@ -442,50 +375,24 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 
 | # | Scenario | Finding | Layer |
 | ---: | --- | --- | --- |
-| 1 | No persisted `PENDING` writes; peer-first `0x05` held in RAM only | Rev 3.2 | JVM + Emulator |
-| 2 | 3-gate SAS blocks `0x05` + exact `CA-09` UI copy & Cancel/New QR | **F-02 / CA-09** | JVM |
-| 3 | `insertActivePeer` conflicts (`ACTIVE`, `REVOKED`, legacy `PENDING`, bad caps, bad `device_id`, mismatch collision) | **F-03 / CHT-08** | Emulator |
-| 4 | DB rollback on `insertActivePeer` failure + generic `0x06(0x0004)` (no `0x07`) | **F-03 / F-13 / CHT-12** | Emulator |
-| 5 | `forgetActivePeer` deletes `ACTIVE` only, refuses `REVOKED`/legacy `PENDING` | **F-03 / CHT-08** | Emulator |
-| 6 | **Cancel matrix (`CA-01`):** all 6 points + attempt-scoped cleanup (wrong `pairing_hash` / `REVOKED` untouched) + deterministic `Cancel` vs. `0x07` race + no later Flow C after completed cancel | **CA-01 / CA-10 / F-03** | JVM + Emulator |
-| 7 | **Crash-safe journal & restart tests (`CA-13`):** process death (a) after `insertActivePeer` commits before Cancel starts *(honesty test)*; (b) after `CANCEL_PAIRING` recorded before cleanup; (c) during cleanup tx; (d) after cleanup commits before user ack; (e) restart after successful cancel; (f) restart after incomplete Forget; (g) restart after incomplete Revoke; (h) verify no cancelled/forgotten peer becomes usable via Flow C | **CA-13 / CA-06 / U-5** | JVM + Emulator |
+| 1–5 | No persisted `PENDING`; 3-gate SAS (`CA-09`); `insertActivePeer` conflicts & rollback (no `0x07`); `forgetActivePeer` (`ACTIVE` only) | **F-02 / F-03 / CA-09 / CHT-08 / CHT-12** | JVM + Emulator |
+| 6 | **Cancel matrix (`CA-01`, `CA-17`):** all 6 points + attempt-scoped cleanup + deterministic `Cancel` vs. `0x07` race + **no false success UI before TX 2 commits** + no later Flow C after completed cancel | **CA-01 / CA-10 / CA-17** | JVM + Emulator |
+| 7 | **Journal crash & TX matrix (`CA-13`, `CA-17`):** death (a) after UI Cancel tap before actor accepts; (b) after actor accepts before TX 1 commit; (c) after TX 1 commit; (d) during TX 2; (e) after TX 2 commit before user ack; (f) restart with **each** `op_type` (`CANCEL_PAIRING`/`FORGET_PEER`/`REVOKE_PEER`); (g) **duplicate journal op** for same peer (`UNIQUE` + precedence upgrade); (h) retry when target row **missing**; (i) retry when target row is **`REVOKED`** | **CA-13 / CA-17 / U-5** | JVM + Emulator |
 | 8 | **Durable-first Forget/Revoke (`CA-06`):** hung in-flight op doesn't block DB; DB fail stays fail-closed; repeated calls; irreversible send caveat | **CA-06 / CHT-07** | JVM + Emulator |
-| 9 | All 3 valid + 11 invalid `cap_list` golden vectors (§4.6) | **F-04 / CHT-09** | Shared KT/.NET |
-| 10 | All transcript vectors (incl. `SCHANNEL_LABEL`, `0x07`, `rendezvous_tag_b`, **`RECONNECT-V2` `0x12`/`R_v2`/`0x13`/`0x14`**) | **CHT-09 / CA-02 / CA-07 / CA-11** | Shared KT/.NET |
-| 11 | **RFC 9846 §7.5 & RFC 9266 output:** empty context, `null` == empty on TLS 1.3, client/server equality | **CHT-11** | Shared KT/.NET |
-| 12 | **TLS 1.2 rejection, no 0-RTT, resumption disabled, trust-config isolation, `exporter_secret` only** | **CA-08 / CHT-11** | JVM / Localhost |
-| 13 | **Auth-control vs. app-data separation (`CA-14`):** valid `0x01`–`0x07` / `0x11`–`0x14` accepted pre-auth; early app-data frame rejected (`0x06(0x0003)`, zero side effects); Conn 1 rejects all app data | **CA-14** | JVM |
-| 14 | **Staged `RECONNECT-V2` privacy (`CA-11` / `F-08`):** fake `LKB1:` / `LINK-Rcv-` advertiser receives **only** 32 random bytes (`0x11`) — **zero** `initiator_spki_sha256`, `original_pairing_hash`, or caps! Multi-candidate bounded retry (max 3 Flow B), failed-candidate denylist, genuine peer arriving after fake succeeds | **CA-11 / F-08 / CA-02** | JVM |
-| 15 | **RFC 9266 §4.1 lifecycle:** 1 auth instance per TLS conn; app ops continue post-`0x14`; second auth/exporter reuse rejected; close on session end | **CA-03 / CHT-01** | JVM / Localhost |
-| 16 | **Flow A `0x07` barrier:** fast/slow orderings; missing/invalid/wrong-role/transcript/cb/duplicate/premature `0x07` | **CHT-12** | JVM + Emulator |
-| 17 | **`LKBS` + `SSLEngine` buffers (`CA-04`, `CA-12`):** full **16,384 B TLS plaintext record**; **`BUFFER_OVERFLOW`** grow-once & ceiling fail; **`BUFFER_UNDERFLOW`**; **`CLOSED`**; multiple `LKPR` frames from 1 unwrap; 1 `LKPR` frame split across multiple unwraps; chunk split/coalesce/dup/out-of-order/missing `seq`; oversized chunk & provider buffer; **bounded memory under sustained input (backpressure)**; EOF/close | **CA-04 / CA-12** | JVM |
-| 18 | **Drain & `0x06` ordering (`CA-05`):** last `0x07` drain (`SUCCESS`/3 s); callback racing `onDisconnected`; `0x06` in every state; stale/wrong-`peerId` `0x06` ignored | **CA-05 / F-09** | JVM |
-| 19 | **Transparent forwarding vs. terminating MitM relay** | **CHT-02 / F-06 / U-10** | JVM / Localhost |
-| 20 | **Invitation DoS (`CHT-13`/`CA-09`):** malformed `0x03`, invalid HMAC, wrong `invitation_id`, valid HMAC + invalid sig → zero QR burn & `qr_secret` retained; valid proof zeros `qr_secret`; rate limits | **CHT-13 / CHT-10 / CA-09** | JVM |
-| 21 | **Device-specific recovery copy checks (`CA-10`)** across all 4 rows in §6.5 | **CA-10** | JVM |
-| 22 | Initiator send ban before `0x14` & Responder send ban before `0x13`+`0x14` send | **F-10 / CA-11** | JVM |
-| 23 | Directional cap independence + 5-point server check | Rev 3.2 | JVM |
-| 24 | Stale/mismatched `T` in `0x13` aborted (`0x06(0x0004)`); `ACTIVE` untouched | Rev 3.2 | JVM |
-| 25 | Missing/`null`/empty `channel_binding` fails closed (`0x06(0x0007)`) | **F-01** | JVM |
-| 26 | Compressed EC point, `uint32_be` overflow (`0x80000000`), truncated/trailing fuzz | **F-04** | Shared KT/.NET |
-| 27 | Sensitive action requires separate auth/user-presence | `U-7` | JVM |
+| 9–10 | All 3 valid + 11 invalid `cap_list` vectors + all transcript vectors (incl. `SCHANNEL_LABEL`, `0x07`, **`CA-15` `FLOW_B_ADV` / `0x04` v2 / `0x05` v2**, **`RECONNECT-V2` `0x12`/`R_v2`/`0x13`/`0x14`**) | **CHT-09 / CA-07 / CA-11 / CA-15** | Shared KT/.NET |
+| 11 | **Flow B `flow_b_rendezvous_token` (`CA-15`):** missing/wrong-length token in `0x04` rejected (`0x06(0x0003)`); tampered token breaks `0x04`/`0x05` sigs; non-exact `LKB1:` ignored; erased on completion/failure/cancel/30 s expiry; copied `LKB1:` fails `0x12` with zero Initiator leak | **CA-15 / CA-11** | JVM |
+| 12 | **Responder privacy (`CA-16`):** Ready-to-Receive displays privacy warning, auto-stops after 60 s or 3 failed unauth attempts, 4-digit hint does not authenticate | **CA-16 / F-08** | JVM |
+| 13–14 | **RFC 9846 §7.5 & RFC 9266 output; TLS 1.2 reject; no 0-RTT; resumption disabled; `exporter_secret` only; RFC 9266 §4.1 lifecycle** | **CHT-11 / CA-08 / CA-03** | Shared KT/.NET / Localhost |
+| 15 | **Auth-control vs. app-data separation (`CA-14`):** `0x01`–`0x07`/`0x11`–`0x14` accepted pre-auth; early app-data rejected (`0x06(0x0003)`); Conn 1 rejects all app data | **CA-14** | JVM |
+| 16 | **Staged `RECONNECT-V2` privacy (`CA-11` / `F-08`):** fake candidate gets only 32 B nonce (`0x11`); bounded 3-candidate retry; denylist | **CA-11 / F-08 / CA-02** | JVM |
+| 17 | **Flow A `0x07` barrier:** fast/slow; missing/invalid/wrong-role/transcript/cb/duplicate/premature `0x07` | **CHT-12** | JVM + Emulator |
+| 18 | **`LKBS` + `SSLEngine` buffers (`CA-04`, `CA-12`):** full **16,384 B TLS plaintext record**; **`BUFFER_OVERFLOW` preserves already-produced plaintext bytes on reallocation** & ceiling fail; `BUFFER_UNDERFLOW`; `CLOSED`; split/coalesced `LKPR` & chunks; dup/gap/out-of-order `seq`; backpressure; EOF | **CA-04 / CA-12** | JVM |
+| 19 | **Drain & `0x06` ordering (`CA-05`):** last `0x07` drain (`SUCCESS`/3 s); race w/ `onDisconnected`; `0x06` in every state; wrong-`peerId` ignored | **CA-05 / F-09** | JVM |
+| 20–27 | Relay models (`CHT-02`/`U-10`); DoS-safe QR (`CHT-13`/`CA-09`); device-specific copy (`CA-10`); send bans (`F-10`); directional caps; stale `T` abort; missing `channel_binding`; EC/uint32 fuzz; `U-7` auth gate | **Core / Prior findings** | JVM / Localhost / Shared |
 
 ### 10.2 Mandatory Physical-Device & Runtime Parity Tests (Planned — None Executed)
 
-| # | Scenario | Finding |
-| ---: | --- | --- |
-| P1 | Same-connection `getRawAuthenticationToken()` equality (if Option A tested) | **F-01 / U-1** |
-| P2 | ≥10 independent connections token smoke test (**NOT proof of uniqueness/entropy**) | **F-01 / U-1** |
-| P3 | Three-device relay (`A ↔ M ↔ B`): transparent forward + terminating MitM | **F-01 / CHT-02 / F-06** |
-| P4 | Android API 31–35 `SSLEngines` vs. bundled `conscrypt-android:2.10.0` (API 26–35): RFC 9846 null-vs-empty, resumption-disable, `getApplicationBufferSize()`, parity | **CHT-04 / CHT-11 / CA-08 / CA-12 / U-1** |
-| P5 | Windows 11 / Server 2022+ Schannel (`cbLabel = 25` incl. NUL, `cbContextValue = 0`, `pbContextValue = NULL`) vs. Conscrypt/OpenSSL RFC 9266 parity | **CHT-11 / CA-07 / U-9** |
-| P6 | Real Nearby Flow A → Conn 1 close → Flow B `LKB1:` & Flow C `LINK-Rcv-` (incl. spoofed `LKB1:` / `LINK-Rcv-`, 4-digit UX hint, new endpoint IDs, latency) | **CA-02 / CA-11 / CHT-12** |
-| P7 | 80-bit SAS confirmation UI (`CA-09` copy) + Device Details full 64-hex comparison | **F-02 / CA-09 / U-3** |
-| P8 | Offline / airplane-mode-only Nearby pairing & reconnect | Core |
-| P9 | Real Android Keystore `STRONGBOX` / `TEE` / `HARDWARE_BACKED_UNKNOWN` | Core |
-| P10 | Real Android D2D backup migration (DB, WAL/SHM, identity do not migrate) | `U-9` |
-| P11 | Real camera QR scan + `CAMERA` timing + ZXing `String` assessment | **F-12 / U-8** |
-| P12 | API 26–28 BLE fallback check for 36-byte `"LK1:"` and 37-byte `"LKB1:"` advertisements | **F-11 / CA-02** |
+`P1`–`P12` unchanged from Rev 3.3.4 (incl. `P4` Android API 31–35 vs. `conscrypt-android:2.10.0` `getApplicationBufferSize()` & parity; `P5` Win 11/Server 2022+ Schannel `cbLabel = 25` parity; `P6` Flow A → Conn 1 close → Flow B `LKB1:` CSPRNG token & Flow C `LINK-Rcv-` w/ spoofing & Ready-to-Receive warning; `P12` API 26–28 36 B/37 B BLE fallback).
 
 ---
 
@@ -495,8 +402,8 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 - **`U-2`:** Direct `HMAC-SHA-256(qr_secret, qr_tag_input)` vs. `HKDF-SHA-256` derived subkey.
 - **`U-3`:** 3-gate **80-bit SAS** UX & `CA-09` copied-QR copy.
 - **`U-4`:** Low-S ECDSA normalization policy.
-- **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, durable-first `forgetActivePeer`/`revokePeer`, attempt-scoped cancel cleanup, **proposed Schema v2 `pending_trust_ops` journal & startup recovery gate (`CA-13`)**, optional future pairwise `lookup_secret` (`CA-11`), `0x07`, actor drain/precedence, and legacy `PENDING` discard UX.
-- **`U-6`:** Ratify §9.1 pre-verification rate limits, post-Step-5/reconnect cooldowns, valid-`qr_tag`/invalid-sig policy (`CHT-13`), residual copied-QR availability risk (`CA-09`), and revoked-peer temp-session policy.
+- **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, durable-first `forgetActivePeer`/`revokePeer`, attempt-scoped cancel cleanup, **proposed Schema v2 `pending_trust_ops` journal (`UNIQUE(public_key_fingerprint)`, TX 1/TX 2, startup recovery gate, `CA-13`/`CA-17`)**, **`0x04`/`0x05` v2 `flow_b_rendezvous_token` (`CA-15`)**, optional future pairwise `lookup_secret` (`CA-16`), `0x07`, actor drain/precedence, and legacy `PENDING` discard UX.
+- **`U-6`:** Ratify §9.1 rate limits (incl. Flow C *Ready to Receive* 3-fail auto-stop, `CA-16`), cooldowns, valid-`qr_tag`/invalid-sig policy (`CHT-13`), residual copied-QR risk (`CA-09`), and revoked-peer temp-session policy.
 - **`U-7`:** Ratify device identity key auth policy (`setUserAuthenticationRequired(false)` + separate auth/keys for high-risk actions).
 - **`U-8`:** Offline QR library (`CameraX + zxing-core` vs. alt), `CAMERA` timing, `String` exposure handling.
 - **`U-9` (Blocker for Windows channel-binding implementation):** `.NET` `dotnet/runtime#112529` (unreleased) + Win 11 / Server 2022+ Schannel `cbLabel = 25` RFC 9266 parity + D2D migration test.
@@ -509,6 +416,7 @@ Prefer `CameraX + zxing-core` (offline, Play-Services-free; `CAMERA` on Scan cli
 | Revision | Date | Author | Summary |
 | --- | --- | --- | --- |
 | Draft 0–Rev 3.2 | 2026-12-28–29 | Antigravity | Audit, QR-only proposal, 98 B payload, `LKPR`, removed persisted `PENDING`, `Forget`/`Revoke`, Flows A/B/C, 80-bit SAS, `U-10`. |
-| Revision 3.3–3.3.2 | 2026-12-29 | Antigravity | `F-01`–`F-13`, `CHT-01`–`CHT-13` (RFC 9846 §7.5, `0x07` commit barrier, DoS-safe QR policy, Python 3.15.0 vectors). |
-| Revision 3.3.3 | 2026-12-30 | Antigravity | `CA-01`–`CA-10` (6 cancel points, Nearby rendezvous, RFC 9266 §4.1 lifecycle, `LKBS`, actor drain, durable-first Forget/Revoke, Schannel `cbLabel = 25`, §3.6 TLS config, `CA-09` copy, `CA-10` recovery). |
-| **Revision 3.3.4 (Task 3.3G.3.4)** | **2026-12-30** | **Antigravity** | **Closed remaining gaps `CA-11`–`CA-14`:** staged Responder-first **`RECONNECT-V2` (`0x11`–`0x14`)** preventing static identity / `pairing_hash` disclosure to fake `LKB1:` / `LINK-Rcv-` candidates (`CA-11`, `F-08` stays OPEN, new Python 3.15.0 vectors); 3-buffer `SSLEngine` model (`netInBuf` / `appScratchBuf` ≥16,384 B, cap 32,768 B / `lkprDecoderBuf` 4,096 B) + `BUFFER_OVERFLOW`/`BUFFER_UNDERFLOW`/`CLOSED`/`OK` & backpressure (`CA-12`); proposed Schema v2 **`pending_trust_ops` durable journal** + 7-stage cancel lifecycle + startup fail-closed recovery gate & honest crash-before-intent semantics (`CA-13`); explicit auth-control (`0x01`–`0x07`, `0x11`–`0x14`) vs. prohibited pre-auth app-data separation (`CA-14`). Updated test matrix (**27 grouped automated + 12 physical/runtime, all PLANNED / unexecuted**). **Status remains `PROPOSED — NOT YET SECURITY-APPROVED`; `F-08`, `U-1`, `U-5`, `U-9`, and `U-10` remain open.** |
+| Revision 3.3–3.3.2 | 2026-12-29 | Antigravity | `F-01`–`F-13`, `CHT-01`–`CHT-13` (RFC 9846 §7.5, `0x07` barrier, DoS-safe QR, Python 3.15.0 vectors). |
+| Revision 3.3.3 | 2026-12-30 | Antigravity | `CA-01`–`CA-10` (6 cancel points, rendezvous, RFC 9266 §4.1 lifecycle, `LKBS`, actor drain, durable-first Forget/Revoke, Schannel `cbLabel = 25`, §3.6 TLS config, `CA-09` copy, `CA-10` recovery). |
+| Revision 3.3.4 | 2026-12-30 | Antigravity | `CA-11`–`CA-14` (`RECONNECT-V2` `0x11`–`0x14`, 3-buffer `SSLEngine` model, proposed `pending_trust_ops` journal, auth-control vs. app-data separation). |
+| **Revision 3.3.5 (Task 3.3G.3.5)** | **2026-12-30** | **Antigravity** | **Applied `CA-15`–`CA-17` + `CA-12` plaintext-preservation clarification:** replaced `HMAC-SHA-256(T, ...)` with **CSPRNG 128-bit one-time `flow_b_rendezvous_token`** carried in encrypted `0x04` v2 and bound into `0x04`/`0x05` v2 signatures (new Python 3.15.0 vectors, `CA-15`); corrected Responder SPKI privacy wording to recognize `SHA-256(responder_spki_der)` as a stable pseudonymous device ID + Ready-to-Receive warning/60 s/3-fail auto-stop + deferred `lookup_secret` (`CA-16`); split cancel into 4 explicit states (`CANCEL_REQUESTED_UI` → `CANCEL_PENDING_PERSISTENCE` → `CANCEL_DURABLY_ACCEPTED` → `CANCEL_COMPLETED`), defined exact **TX 1 / atomic TX 2** boundaries, added `UNIQUE(public_key_fingerprint)` with precedence `REVOKE_PEER > FORGET_PEER > CANCEL_PAIRING`, missing/`REVOKED`/duplicate handling, and crash matrix (`CA-17`); mandated preserving already-produced plaintext on `BUFFER_OVERFLOW` reallocation (`CA-12`). **Status remains `PROPOSED — NOT YET SECURITY-APPROVED`; `F-08`, `U-1`, `U-5`, `U-9`, and `U-10` remain open.** |
