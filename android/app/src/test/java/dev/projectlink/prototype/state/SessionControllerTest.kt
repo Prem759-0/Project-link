@@ -523,11 +523,11 @@ class SessionControllerTest {
             runCurrent()
             assertEquals(1, transport.startAdvertisingCalls)
 
-            // Saturate controlQueue (capacity = 2) synchronously before owner runs.
-            controller.reportNonSessionError("fill-1")
-            controller.reportNonSessionError("fill-2")
-            // Third command overflows controlQueue -> MUST trigger fail-closed!
-            controller.reportNonSessionError("fill-3-overflow")
+            // Fill suspended rendezvous waiter + 2-slot buffer, then overflow on the 4th command.
+            controller.reportNonSessionError("fill-rendezvous")
+            controller.reportNonSessionError("fill-slot-1")
+            controller.reportNonSessionError("fill-slot-2")
+            controller.reportNonSessionError("fill-overflow")
 
             // Complete radio call while queue is saturated -> dedicated channel must still process cleanly.
             advGate.complete(Result.success(Unit))

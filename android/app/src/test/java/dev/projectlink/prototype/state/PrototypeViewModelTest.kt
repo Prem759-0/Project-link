@@ -364,6 +364,17 @@ class PrototypeViewModelTest {
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
         assertEquals(listOf("ep-late"), transport.rejectedPeers)
 
+        // While ep-late awaits terminal ConnectionRejected, delayed ConnectionEstablished is ignored
+        // without issuing an overlapping disconnect RPC.
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-late", "LINK-Temp-LATE")))
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertTrue(transport.disconnectedPeers.isEmpty())
+
+        // Once terminal ConnectionRejected clears quarantine, a still-later ConnectionEstablished is disconnected.
+        transport.emit(TransportEvent.ConnectionRejected("ep-late", "Connection timed out."))
+        runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-late", "LINK-Temp-LATE")))
         runCurrent()
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
