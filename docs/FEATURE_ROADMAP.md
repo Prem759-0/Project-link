@@ -12,7 +12,7 @@ Related: [requirements](PRODUCT_REQUIREMENTS.md), [status](STATUS.md), [decision
 - **Deliverables:** this document set, reserved folders, decision log. No feature code.
 - **Acceptance:** the files exist, existing `LICENSE` is intact, no secrets were added, and proposals are labeled as proposals.
 - **Risks:** treating this folder as done software. The status file exists to prevent that.
-- **Effort:** days, not a release. This phase is the current task.
+- **Effort:** days, not a release. Phase 0 foundation docs exist; current work is Phase 1 foundations & design review (see [status](STATUS.md)).
 
 ## Phase 1 — Minimal secure device identity and pairing
 
