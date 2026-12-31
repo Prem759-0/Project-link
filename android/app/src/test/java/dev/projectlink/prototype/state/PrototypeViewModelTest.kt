@@ -367,22 +367,27 @@ class PrototypeViewModelTest {
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
         assertEquals(listOf("ep-late"), transport.rejectedPeers)
 
-        // While ep-late awaits terminal ConnectionRejected, delayed ConnectionEstablished is ignored
-        // without issuing an overlapping disconnect RPC.
-        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-late", "LINK-Temp-LATE")))
-        runCurrent()
-        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
-        assertNull(vm.uiState.value.connectedPeer)
-        assertTrue(transport.disconnectedPeers.isEmpty())
-
-        // Once terminal ConnectionRejected clears quarantine, a still-later ConnectionEstablished is disconnected.
-        transport.emit(TransportEvent.ConnectionRejected("ep-late", "Connection timed out."))
-        runCurrent()
+        // Task 3.3I.9: While ep-late is quarantined awaiting terminal ConnectionRejected, a delayed
+        // ConnectionEstablished must NOT be silently ignored — it must schedule a tracked
+        // disconnectFromPeer() without entering CONNECTED, and upgrade cleanup to ESTABLISHED_DISCONNECT.
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-late", "LINK-Temp-LATE")))
         runCurrent()
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
         assertNull(vm.uiState.value.connectedPeer)
         assertEquals(listOf("ep-late"), transport.disconnectedPeers)
+
+        // ConnectionRejected does NOT clear ESTABLISHED_DISCONNECT quarantine; Disconnected does.
+        transport.emit(TransportEvent.ConnectionRejected("ep-late", "Connection timed out."))
+        runCurrent()
+        transport.emit(TransportEvent.Disconnected("ep-late", "Disconnected after timeout."))
+        runCurrent()
+
+        // Once quarantine clears, a still-later ConnectionEstablished is also disconnected.
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-late", "LINK-Temp-LATE")))
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertEquals(listOf("ep-late", "ep-late"), transport.disconnectedPeers)
     }
 
     // Scenario 4b: Unconfirmed ConnectionEstablished without local user accept must NOT enter CONNECTED.

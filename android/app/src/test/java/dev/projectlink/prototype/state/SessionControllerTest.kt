@@ -1265,7 +1265,9 @@ class SessionControllerTest {
         // MUST remain quarantined awaiting Task completion!
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-rej"))
         assertTrue(
-            controller.state.value.sessionLog.any { it.message.contains("awaiting cleanup RPC completion", ignoreCase = true) }
+            controller.state.value.sessionLog.any {
+                it.message.contains("remaining cleanup operation", ignoreCase = true)
+            }
         )
 
         // Same-peer reconnect MUST remain blocked before Task completes.
