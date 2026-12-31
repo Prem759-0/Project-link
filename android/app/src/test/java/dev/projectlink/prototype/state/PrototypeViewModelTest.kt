@@ -543,6 +543,10 @@ class PrototypeViewModelTest {
         assertNull(vm.uiState.value.lastPongSequence)
         assertNull(vm.uiState.value.lastPongRoundTripMs)
 
+        // Nearby delivers terminal onDisconnected before ep-s1 may be reused.
+        transport.emit(TransportEvent.Disconnected("ep-s1", "Disconnected."))
+        runCurrent()
+
         // Session 2 on same endpoint ID starts fresh at PING #1 with no leaked RTT.
         transport.emit(
             TransportEvent.ConnectionInitiated(
@@ -602,6 +606,10 @@ class PrototypeViewModelTest {
         )
 
         vm.disconnect()
+        runCurrent()
+
+        // Nearby delivers terminal onDisconnected before ep-same may be reused.
+        transport.emit(TransportEvent.Disconnected("ep-same", "Disconnected."))
         runCurrent()
 
         // Session 2: reconnect on SAME endpoint ID and send PING #1 at SAME fakeClock = 1_000L.

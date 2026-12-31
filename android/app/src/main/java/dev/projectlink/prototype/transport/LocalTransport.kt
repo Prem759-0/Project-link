@@ -2,6 +2,9 @@ package dev.projectlink.prototype.transport
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Runs a suspending transport call, wrapping ordinary [Exception]s into [Result.failure] while
@@ -115,9 +118,19 @@ sealed interface TransportEvent {
  * Future adapters (e.g., LAN/TLS sockets, LocalOnlyHotspot, WebRTC) implement this interface
  * without rewriting Compose screens or state management.
  */
+private val NO_CONTROL_OVERFLOW: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
+
 interface LocalTransport {
     val transportLabel: String
     val events: Flow<TransportEvent>
+
+    /**
+     * Sticky fail-closed error signal raised if an adapter's bounded critical control buffer
+     * overflows and cannot guarantee delivery of a lifecycle event. Never silently evicts older
+     * critical events.
+     */
+    val controlOverflowError: StateFlow<String?>
+        get() = NO_CONTROL_OVERFLOW
 
     fun checkAvailability(): TransportAvailability
 

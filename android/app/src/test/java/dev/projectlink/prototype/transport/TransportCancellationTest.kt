@@ -1,5 +1,6 @@
 package dev.projectlink.prototype.transport
 
+import dev.projectlink.prototype.nearby.BoundedControlEventEmitter
 import dev.projectlink.prototype.nearby.awaitTaskOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -10,6 +11,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -101,5 +104,63 @@ class TransportCancellationTest {
         runCurrent()
 
         assertEquals("first", deferred.await())
+    }
+
+    // Task 3.3I.4 Test 1 & 2: Saturating the adapter control-event buffer must NOT silently evict
+    // older critical events and must trip the sticky fail-closed overflow error.
+    @Test
+    fun boundedControlEventEmitter_doesNotDropOldest_andTripsOverflowOnConnectionInitiated() = runTest {
+        val emitter = BoundedControlEventEmitter<TransportEvent>(capacity = 2)
+        val collected = mutableListOf<TransportEvent>()
+        val collectorJob = launch {
+            emitter.events.collect { collected.add(it) }
+        }
+        runCurrent()
+
+        val e1 = TransportEvent.PeerFound(DiscoveredPeer("ep-1", "One"))
+        val e2 = TransportEvent.PeerFound(DiscoveredPeer("ep-2", "Two"))
+        val criticalAuth = TransportEvent.ConnectionInitiated(
+            PendingAuthentication("ep-3", "Three", "1234", isIncoming = true, attemptToken = 1L)
+        )
+
+        assertTrue(emitter.emit(e1, "PeerFound"))
+        assertTrue(emitter.emit(e2, "PeerFound"))
+        assertNull(emitter.overflowError.value)
+
+        // Third emission saturates capacity=2 -> MUST return false and trip fail-closed error,
+        // without evicting e1 or e2.
+        assertFalse(emitter.emit(criticalAuth, "ConnectionInitiated"))
+        assertNotNull(emitter.overflowError.value)
+        assertTrue(emitter.overflowError.value!!.contains("ConnectionInitiated"))
+
+        runCurrent()
+        assertEquals(listOf(e1, e2), collected)
+        collectorJob.cancel()
+    }
+
+    @Test
+    fun boundedControlEventEmitter_tripsOverflowOnDisconnectedWithoutEvictingOlderEvents() = runTest {
+        val emitter = BoundedControlEventEmitter<TransportEvent>(capacity = 2)
+        val collected = mutableListOf<TransportEvent>()
+        val collectorJob = launch {
+            emitter.events.collect { collected.add(it) }
+        }
+        runCurrent()
+
+        val e1 = TransportEvent.ConnectionInitiated(
+            PendingAuthentication("ep-1", "One", "1111", isIncoming = true, attemptToken = 1L)
+        )
+        val e2 = TransportEvent.ConnectionEstablished(ConnectedPeer("ep-1", "One"), attemptToken = 1L)
+        val e3 = TransportEvent.Disconnected("ep-1", "Dropped", attemptToken = 1L)
+
+        assertTrue(emitter.emit(e1, "ConnectionInitiated"))
+        assertTrue(emitter.emit(e2, "ConnectionEstablished"))
+        assertFalse(emitter.emit(e3, "Disconnected"))
+        assertNotNull(emitter.overflowError.value)
+        assertTrue(emitter.overflowError.value!!.contains("Disconnected"))
+
+        runCurrent()
+        assertEquals(listOf(e1, e2), collected)
+        collectorJob.cancel()
     }
 }

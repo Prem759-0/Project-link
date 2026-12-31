@@ -31,7 +31,10 @@ import dev.projectlink.prototype.transport.runTransportUnit
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.ConcurrentHashMap
@@ -77,6 +80,41 @@ internal suspend fun <T> awaitTaskOutcome(
 }
 
 /**
+ * Bounded, fail-closed emitter for critical transport control/lifecycle events.
+ *
+ * Guarantees:
+ * - Uses [BufferOverflow.SUSPEND] so [tryEmit] NEVER silently evicts an older critical event
+ *   (unlike `DROP_OLDEST`).
+ * - If the buffer is full when [emit] is called, latches a sticky [overflowError] message so
+ *   `SessionController` can halt the session safely instead of silently diverging.
+ * - Does NOT claim that `tryEmit` guarantees delivery when saturated.
+ */
+internal class BoundedControlEventEmitter<T>(
+    capacity: Int,
+) {
+    private val _events = MutableSharedFlow<T>(
+        replay = 0,
+        extraBufferCapacity = capacity,
+        onBufferOverflow = BufferOverflow.SUSPEND,
+    )
+    val events: Flow<T> = _events.asSharedFlow()
+
+    private val _overflowError = MutableStateFlow<String?>(null)
+    val overflowError: StateFlow<String?> = _overflowError.asStateFlow()
+
+    fun emit(event: T, label: String): Boolean {
+        val accepted = _events.tryEmit(event)
+        if (!accepted) {
+            _overflowError.compareAndSet(
+                null,
+                "Critical transport control buffer overflowed while delivering $label; session halted safely.",
+            )
+        }
+        return accepted
+    }
+}
+
+/**
  * Google Play Services Nearby Connections adapter using [Strategy.P2P_POINT_TO_POINT].
  *
  * Security & lifecycle boundaries:
@@ -89,16 +127,19 @@ internal suspend fun <T> awaitTaskOutcome(
  *
  * Callback provenance limitation:
  * - Google Nearby Connections `ConnectionLifecycleCallback` supplies only `endpointId` (no
- *   caller-supplied attempt handle). This adapter assigns monotonic `attemptToken` values on
- *   `onConnectionInitiated` and carries them through `onConnectionResult` / `onDisconnected` so
- *   downstream state machines can distinguish sequential lifecycles. It cannot prove wire-level
- *   provenance if Play services itself delivered overlapping callbacks for the same `endpointId`;
- *   `SessionController` therefore also quarantines endpoints whose cleanup is unresolved.
+ *   caller-supplied attempt handle). `activeAttemptTokens` assigns monotonic tokens on
+ *   `onConnectionInitiated` and looks up the current token by `endpointId` on `onConnectionResult`
+ *   and `onDisconnected`. This is NOT guaranteed wire-level per-callback provenance if Play
+ *   services ever delivered overlapping callbacks for the same `endpointId`. `SessionController`
+ *   therefore enforces conservative endpoint quarantine until terminal lifecycle confirmation.
+ * - `onEndpointIdRotation(String)` applies to advertising endpoint ID rotation and does not
+ *   provide per-attempt correlation provenance; standard non-rotating advertising is used here.
  *
  * Overload isolation:
- * - Control/lifecycle events and payload events use separate bounded buffers merged into [events]
- *   so a high-rate peer flooding BYTES payloads cannot evict authentication, connection, rejection,
- *   or disconnect events.
+ * - Critical control/lifecycle events go through [BoundedControlEventEmitter] (never `DROP_OLDEST`;
+ *   latches sticky [controlOverflowError] if saturated).
+ * - Payload events go through a separate `DROP_LATEST` buffer so high-rate BYTES payloads cannot
+ *   crowd or evict control/lifecycle events.
  */
 class NearbyConnectionsAdapter(
     context: Context,
@@ -111,10 +152,8 @@ class NearbyConnectionsAdapter(
 
     private val released = AtomicBoolean(false)
 
-    private val _controlEvents = MutableSharedFlow<TransportEvent>(
-        replay = 0,
-        extraBufferCapacity = CONTROL_EVENT_BUFFER_CAPACITY,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    private val controlEmitter = BoundedControlEventEmitter<TransportEvent>(
+        capacity = CONTROL_EVENT_BUFFER_CAPACITY,
     )
     private val _payloadEvents = MutableSharedFlow<TransportEvent>(
         replay = 0,
@@ -123,9 +162,10 @@ class NearbyConnectionsAdapter(
     )
     override val transportLabel: String = "Google Nearby Connections (P2P_POINT_TO_POINT)"
     override val events: Flow<TransportEvent> = merge(
-        _controlEvents.asSharedFlow(),
+        controlEmitter.events,
         _payloadEvents.asSharedFlow(),
     )
+    override val controlOverflowError: StateFlow<String?> = controlEmitter.overflowError
 
     private val knownEndpointNames = ConcurrentHashMap<String, String>()
     private val activeAttemptTokens = ConcurrentHashMap<String, Long>()
@@ -137,20 +177,21 @@ class NearbyConnectionsAdapter(
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
             if (released.get()) return
             knownEndpointNames[endpointId] = info.endpointName
-            _controlEvents.tryEmit(
+            controlEmitter.emit(
                 TransportEvent.PeerFound(
                     DiscoveredPeer(
                         id = endpointId,
                         displayName = info.endpointName,
                     )
-                )
+                ),
+                label = "PeerFound",
             )
         }
 
         override fun onEndpointLost(endpointId: String) {
             if (released.get()) return
             knownEndpointNames.remove(endpointId)
-            _controlEvents.tryEmit(TransportEvent.PeerLost(endpointId))
+            controlEmitter.emit(TransportEvent.PeerLost(endpointId), label = "PeerLost")
         }
     }
 
@@ -158,27 +199,30 @@ class NearbyConnectionsAdapter(
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (released.get()) return
             if (payload.type != Payload.Type.BYTES) {
-                _controlEvents.tryEmit(
+                controlEmitter.emit(
                     TransportEvent.ErrorOccurred(
                         "Ignored non-BYTES payload (type=${payload.type}) from temporary peer."
-                    )
+                    ),
+                    label = "NonBytesPayloadError",
                 )
                 return
             }
 
             val bytes = payload.asBytes()
             if (bytes == null) {
-                _controlEvents.tryEmit(
-                    TransportEvent.ErrorOccurred("Received empty/null BYTES payload.")
+                controlEmitter.emit(
+                    TransportEvent.ErrorOccurred("Received empty/null BYTES payload."),
+                    label = "NullPayloadError",
                 )
                 return
             }
 
             if (bytes.size > PingPongProtocol.NEARBY_HARD_LIMIT_BYTES) {
-                _controlEvents.tryEmit(
+                controlEmitter.emit(
                     TransportEvent.ErrorOccurred(
                         "Rejected oversized payload (${bytes.size} bytes) exceeding 32 KB limit."
-                    )
+                    ),
+                    label = "OversizedPayloadError",
                 )
                 return
             }
@@ -208,9 +252,8 @@ class NearbyConnectionsAdapter(
                 totalBytes = update.totalBytes,
                 status = mappedStatus,
             )
-            // Only terminal failure/cancel updates belong on the control lane.
             if (mappedStatus == TransferStatus.FAILURE || mappedStatus == TransferStatus.CANCELED) {
-                _controlEvents.tryEmit(event)
+                controlEmitter.emit(event, label = "PayloadTransfer${mappedStatus.name}")
             } else {
                 _payloadEvents.tryEmit(event)
             }
@@ -221,11 +264,12 @@ class NearbyConnectionsAdapter(
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
             if (released.get()) return
             knownEndpointNames[endpointId] = connectionInfo.endpointName
+            // Keep existing token if a duplicate initiation arrives before terminal result/disconnect.
             val token = activeAttemptTokens.computeIfAbsent(endpointId) {
                 nextAttemptToken.getAndIncrement()
             }
             // Never auto-accept. Emit authenticationDigits so both users must compare and decide.
-            _controlEvents.tryEmit(
+            controlEmitter.emit(
                 TransportEvent.ConnectionInitiated(
                     PendingAuthentication(
                         peerId = endpointId,
@@ -234,7 +278,8 @@ class NearbyConnectionsAdapter(
                         isIncoming = connectionInfo.isIncomingConnection,
                         attemptToken = token,
                     )
-                )
+                ),
+                label = "ConnectionInitiated",
             )
         }
 
@@ -245,37 +290,40 @@ class NearbyConnectionsAdapter(
             when (code) {
                 ConnectionsStatusCodes.STATUS_OK -> {
                     val token = activeAttemptTokens[endpointId]
-                    _controlEvents.tryEmit(
+                    controlEmitter.emit(
                         TransportEvent.ConnectionEstablished(
                             peer = ConnectedPeer(
                                 peerId = endpointId,
                                 unverifiedDisplayName = peerName,
                             ),
                             attemptToken = token,
-                        )
+                        ),
+                        label = "ConnectionEstablished",
                     )
                 }
                 ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
                     knownEndpointNames.remove(endpointId)
                     val token = activeAttemptTokens.remove(endpointId)
-                    _controlEvents.tryEmit(
+                    controlEmitter.emit(
                         TransportEvent.ConnectionRejected(
                             peerId = endpointId,
                             detail = "Connection was rejected by a device.",
                             attemptToken = token,
-                        )
+                        ),
+                        label = "ConnectionRejected",
                     )
                 }
                 else -> {
                     knownEndpointNames.remove(endpointId)
                     val token = activeAttemptTokens.remove(endpointId)
                     val label = ConnectionsStatusCodes.getStatusCodeString(code)
-                    _controlEvents.tryEmit(
+                    controlEmitter.emit(
                         TransportEvent.ConnectionFailed(
                             peerId = endpointId,
                             detail = "Connection failed ($label / code $code).",
                             attemptToken = token,
-                        )
+                        ),
+                        label = "ConnectionFailed",
                     )
                 }
             }
@@ -285,12 +333,13 @@ class NearbyConnectionsAdapter(
             if (released.get()) return
             knownEndpointNames.remove(endpointId)
             val token = activeAttemptTokens.remove(endpointId)
-            _controlEvents.tryEmit(
+            controlEmitter.emit(
                 TransportEvent.Disconnected(
                     peerId = endpointId,
                     reason = "Peer disconnected or left range.",
                     attemptToken = token,
-                )
+                ),
+                label = "Disconnected",
             )
         }
     }
@@ -446,7 +495,7 @@ class NearbyConnectionsAdapter(
     }
 
     companion object {
-        private const val CONTROL_EVENT_BUFFER_CAPACITY: Int = 64
+        internal const val CONTROL_EVENT_BUFFER_CAPACITY: Int = 64
         private const val PAYLOAD_EVENT_BUFFER_CAPACITY: Int = 32
     }
 }

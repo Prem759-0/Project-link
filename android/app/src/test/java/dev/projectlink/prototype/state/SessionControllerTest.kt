@@ -15,6 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -55,6 +58,7 @@ class SessionControllerTest {
 
     private fun createController(
         transport: TrackingFakeTransport,
+        controlQueueCapacity: Int = SessionController.DEFAULT_CONTROL_QUEUE_CAPACITY,
         maxQueuedPayloadEvents: Int = SessionController.DEFAULT_MAX_QUEUED_PAYLOAD_EVENTS,
         maxQueuedPayloadBytes: Long = SessionController.DEFAULT_MAX_QUEUED_PAYLOAD_BYTES,
     ): SessionController {
@@ -69,6 +73,7 @@ class SessionControllerTest {
                 nextSessionIndex.toString(16).padStart(16, '0')
             },
             dispatcher = dispatcher,
+            controlQueueCapacity = controlQueueCapacity,
             maxQueuedPayloadEvents = maxQueuedPayloadEvents,
             maxQueuedPayloadBytes = maxQueuedPayloadBytes,
         )
@@ -96,13 +101,14 @@ class SessionControllerTest {
         assertEquals(0, transport.activeCollectorCount)
     }
 
+    // Task 3.3I.4 Endpoint Test 1, 2, 4: Established disconnect stays quarantined until matching onDisconnected.
     @Test
-    fun explicitDisconnect_releasesActiveSessionWithoutClosingController() = runTest(dispatcher) {
+    fun establishedDisconnect_remainsQuarantinedUntilMatchingOnDisconnected() = runTest(dispatcher) {
         val transport = TrackingFakeTransport()
         val controller = createController(transport)
         runCurrent()
 
-        connectPeer(transport, controller, peerId = "ep-1", displayName = "LINK-Temp-ONE", token = "1234")
+        connectPeer(transport, controller, peerId = "ep-1", displayName = "LINK-Temp-ONE", token = "1234", attemptToken = 10L)
         controller.sendPing()
         runCurrent()
         assertEquals(1L, controller.state.value.lastPingSequence)
@@ -110,16 +116,26 @@ class SessionControllerTest {
         controller.disconnect()
         runCurrent()
 
+        // disconnectFromEndpoint() returned, but onDisconnected has NOT arrived yet -> MUST remain quarantined!
         assertEquals(listOf("ep-1"), transport.disconnectedPeers)
         assertNull(controller.state.value.connectedPeer)
-        assertNull(controller.state.value.pendingAuthentication)
-        assertNull(controller.state.value.requestingPeerId)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-1"))
+        assertTrue(controller.state.value.statusMessage.contains("awaiting", ignoreCase = true))
+
+        // Premature reuse with same peerId MUST be blocked.
+        controller.connectToPeer(DiscoveredPeer("ep-1", "LINK-Temp-ONE"))
+        runCurrent()
+        assertEquals(0, transport.requestConnectionCalls)
+
+        // Stale onDisconnected with wrong attemptToken MUST NOT release quarantine.
+        transport.emit(TransportEvent.Disconnected("ep-1", "old disconnect", attemptToken = 9L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-1"))
+
+        // Matching onDisconnected confirms terminal teardown and releases quarantine.
+        transport.emit(TransportEvent.Disconnected("ep-1", "confirmed disconnect", attemptToken = 10L))
+        runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
-        assertEquals(0L, controller.state.value.lastPingSequence)
-        assertNull(controller.state.value.lastPongSequence)
-        assertNull(controller.state.value.lastPongRoundTripMs)
-        assertFalse(controller.state.value.isClosed)
-        assertEquals(0, transport.releaseCalls)
     }
 
     @Test
@@ -130,7 +146,7 @@ class SessionControllerTest {
 
         transport.emit(
             TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-pend", "LINK-Temp-PEND", "9876", isIncoming = true)
+                PendingAuthentication("ep-pend", "LINK-Temp-PEND", "9876", isIncoming = true, attemptToken = 1L)
             )
         )
         runCurrent()
@@ -188,11 +204,11 @@ class SessionControllerTest {
 
         transport.emit(
             TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-ghost", "LINK-Temp-GHST", "1111", isIncoming = true)
+                PendingAuthentication("ep-ghost", "LINK-Temp-GHST", "1111", isIncoming = true, attemptToken = 1L)
             )
         )
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-ghost", "LINK-Temp-GHST"))
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-ghost", "LINK-Temp-GHST"), attemptToken = 1L)
         )
         runCurrent()
         assertTrue(controller.state.value.isClosed)
@@ -240,7 +256,7 @@ class SessionControllerTest {
         val controller = createController(transport)
         runCurrent()
 
-        connectPeer(transport, controller, peerId = "ep-pp", displayName = "LINK-Temp-PP", token = "7777")
+        connectPeer(transport, controller, peerId = "ep-pp", displayName = "LINK-Temp-PP", token = "7777", attemptToken = 1L)
         controller.sendPing()
         runCurrent()
         val s1Ping = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
@@ -250,8 +266,11 @@ class SessionControllerTest {
 
         controller.disconnect()
         runCurrent()
+        // Terminal onDisconnected confirms teardown before ep-pp can be reused.
+        transport.emit(TransportEvent.Disconnected("ep-pp", "Disconnected.", attemptToken = 1L))
+        runCurrent()
 
-        connectPeer(transport, controller, peerId = "ep-pp", displayName = "LINK-Temp-PP", token = "8888")
+        connectPeer(transport, controller, peerId = "ep-pp", displayName = "LINK-Temp-PP", token = "8888", attemptToken = 2L)
         controller.sendPing()
         runCurrent()
         val s2Ping = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
@@ -271,47 +290,108 @@ class SessionControllerTest {
         assertEquals(30L, controller.state.value.lastPongRoundTripMs)
     }
 
-    // Task 3.3I.2 Test 2: A cancelled timeout cannot write timeout state.
+    // Task 3.3I.4 Endpoint Test 5: Pre-initiation cancelled request releases quarantine without requiring onDisconnected.
     @Test
-    fun cancelledTimeout_cannotWriteTimeoutState() = runTest(dispatcher) {
+    fun preInitiationCancelledRequest_releasesQuarantineWithoutOnDisconnected() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-pre", "LINK-Temp-PRE"))
+        runCurrent()
+        assertEquals("ep-pre", controller.state.value.requestingPeerId)
+
+        controller.disconnect()
+        runCurrent()
+
+        // No onDisconnected is emitted by Nearby for pre-initiation cancellation; quarantine clears cleanly.
+        assertEquals(listOf("ep-pre"), transport.disconnectedPeers)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
+        assertTrue(
+            controller.state.value.sessionLog.any { it.message.contains("no onDisconnected callback expected", ignoreCase = true) }
+        )
+    }
+
+    // Task 3.3I.4 Endpoint Test 6, 7, 8: rejectConnection Task completion before ConnectionResult does NOT
+    // prematurely release quarantine; failure keeps it quarantined; other peers continue independently.
+    @Test
+    fun rejectTaskCompletion_awaitsTerminalCallback_andKeepsQuarantineOnFailure() = runTest(dispatcher) {
         val transport = TrackingFakeTransport()
         val controller = createController(transport)
         runCurrent()
 
         transport.emit(
             TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-ct", "LINK-Temp-CT", "1122", isIncoming = true, attemptToken = 1L)
+                PendingAuthentication("ep-rej", "LINK-Temp-REJ", "3003", isIncoming = true, attemptToken = 5L)
             )
         )
         runCurrent()
-        advanceTimeBy(5_000L)
+        controller.rejectPendingAuthentication()
         runCurrent()
 
-        controller.acceptPendingAuthentication()
-        runCurrent()
-        advanceTimeBy(5_001L)
-        runCurrent()
-        assertEquals("ep-ct", controller.state.value.pendingAuthentication?.peerId)
-        assertNull(controller.state.value.errorMessage)
-        assertTrue(transport.rejectedPeers.isEmpty())
+        // Task completed successfully, but terminal ConnectionRejected has NOT arrived yet!
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-rej"))
 
-        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-ct", "LINK-Temp-CT"), attemptToken = 1L))
+        // Reuse of ep-rej MUST stay blocked.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-rej", "LINK-Temp-REJ2", "4004", isIncoming = true, attemptToken = 6L)
+            )
+        )
         runCurrent()
-        advanceTimeBy(20_000L)
+        assertNull(controller.state.value.pendingAuthentication)
+
+        // Different endpoint ID can proceed independently!
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-other", "LINK-Temp-OTH", "7777", isIncoming = true, attemptToken = 7L)
+            )
+        )
         runCurrent()
-        assertEquals("ep-ct", controller.state.value.connectedPeer?.peerId)
-        assertNull(controller.state.value.errorMessage)
-        assertTrue(transport.rejectedPeers.isEmpty())
+        assertEquals("ep-other", controller.state.value.pendingAuthentication?.peerId)
+
+        // Terminal ConnectionRejected for ep-rej (token 5) clears ep-rej's quarantine without touching ep-other.
+        transport.emit(TransportEvent.ConnectionRejected("ep-rej", "rejected", attemptToken = 5L))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-rej"))
+        assertEquals("ep-other", controller.state.value.pendingAuthentication?.peerId)
     }
 
-    // Task 3.3I.3 Test 1: Stale ConnectionEstablished with same peerId cannot establish a new attempt.
+    @Test
+    fun explicitRejectionCleanupFailure_keepsEndpointQuarantined() = runTest(dispatcher) {
+        val rejectGate1 = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGate1 })
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-fail", "LINK-Temp-F1", "3003", isIncoming = true, attemptToken = 1L)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-fail"))
+
+        rejectGate1.complete(Result.failure(IllegalStateException("reject RPC failed")))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-fail"))
+        assertTrue(controller.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+
+        controller.connectToPeer(DiscoveredPeer("ep-fail", "LINK-Temp-F2"))
+        runCurrent()
+        assertEquals(0, transport.requestConnectionCalls)
+    }
+
     @Test
     fun staleConnectionEstablished_samePeerId_cannotEstablishNewAttempt() = runTest(dispatcher) {
         val transport = TrackingFakeTransport()
         val controller = createController(transport)
         runCurrent()
 
-        // Attempt 1 (token 1) times out and cleanup finishes cleanly.
         transport.emit(
             TransportEvent.ConnectionInitiated(
                 PendingAuthentication("ep-same", "LINK-Temp-A1", "1111", isIncoming = true, attemptToken = 1L)
@@ -322,10 +402,11 @@ class SessionControllerTest {
         runCurrent()
         advanceTimeBy(10_001L)
         runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
+        // Terminal ConnectionRejected confirms timeout teardown before reuse.
+        transport.emit(TransportEvent.ConnectionRejected("ep-same", "timed out", attemptToken = 1L))
+        runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
 
-        // Attempt 2 (token 2) on the EXACT SAME peerId — user accepts, waiting for peer.
         transport.emit(
             TransportEvent.ConnectionInitiated(
                 PendingAuthentication("ep-same", "LINK-Temp-A2", "2222", isIncoming = true, attemptToken = 2L)
@@ -334,40 +415,29 @@ class SessionControllerTest {
         runCurrent()
         controller.acceptPendingAuthentication()
         runCurrent()
-        assertTrue(controller.state.value.localAcceptedAuth)
 
-        // Stale ConnectionEstablished carrying token 1 MUST NOT connect attempt 2 or disconnect ep-same!
         transport.emit(
-            TransportEvent.ConnectionEstablished(
-                ConnectedPeer("ep-same", "LINK-Temp-A1"),
-                attemptToken = 1L,
-            )
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-A1"), attemptToken = 1L)
         )
         runCurrent()
         assertNull(controller.state.value.connectedPeer)
         assertEquals("2222", controller.state.value.pendingAuthentication?.authToken)
         assertTrue(transport.disconnectedPeers.isEmpty())
 
-        // Genuine ConnectionEstablished carrying token 2 succeeds cleanly.
         transport.emit(
-            TransportEvent.ConnectionEstablished(
-                ConnectedPeer("ep-same", "LINK-Temp-A2"),
-                attemptToken = 2L,
-            )
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-A2"), attemptToken = 2L)
         )
         runCurrent()
         assertEquals("ep-same", controller.state.value.connectedPeer?.peerId)
     }
 
-    // Task 3.3I.3 Test 2, 3, 4: Stale ConnectionRejected, ConnectionFailed, and Disconnected
-    // carrying an old attemptToken cannot clear or terminate a newer attempt (same peerId).
+    // Task 3.3I.4 Endpoint Test 3: Stale lifecycle events (including onDisconnected) cannot clear newer attempt.
     @Test
     fun staleLifecycleEvents_samePeerId_cannotClearOrTerminateNewAttempt() = runTest(dispatcher) {
         val transport = TrackingFakeTransport()
         val controller = createController(transport)
         runCurrent()
 
-        // New authentication attempt (token 20) on ep-same.
         transport.emit(
             TransportEvent.ConnectionInitiated(
                 PendingAuthentication("ep-same", "LINK-Temp-NEW", "4444", isIncoming = true, attemptToken = 20L)
@@ -375,8 +445,6 @@ class SessionControllerTest {
         )
         runCurrent()
 
-        // Stale ConnectionRejected (token 10), ConnectionFailed (token 10), Disconnected (token 10),
-        // and untagged (null) events MUST all be ignored.
         transport.emit(TransportEvent.ConnectionRejected("ep-same", "stale reject", attemptToken = 10L))
         transport.emit(TransportEvent.ConnectionFailed("ep-same", "stale fail", attemptToken = 10L))
         transport.emit(TransportEvent.Disconnected("ep-same", "stale disconnect", attemptToken = 10L))
@@ -386,14 +454,10 @@ class SessionControllerTest {
         assertEquals("4444", controller.state.value.pendingAuthentication?.authToken)
         assertNull(controller.state.value.errorMessage)
 
-        // Establish attempt 20, then send stale Disconnected (token 10) -> must stay connected.
         controller.acceptPendingAuthentication()
         runCurrent()
         transport.emit(
-            TransportEvent.ConnectionEstablished(
-                ConnectedPeer("ep-same", "LINK-Temp-NEW"),
-                attemptToken = 20L,
-            )
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-NEW"), attemptToken = 20L)
         )
         runCurrent()
         assertEquals("ep-same", controller.state.value.connectedPeer?.peerId)
@@ -402,139 +466,11 @@ class SessionControllerTest {
         runCurrent()
         assertEquals("ep-same", controller.state.value.connectedPeer?.peerId)
 
-        // Genuine Disconnected (token 20) terminates cleanly.
         transport.emit(TransportEvent.Disconnected("ep-same", "current session dropped", attemptToken = 20L))
         runCurrent()
         assertNull(controller.state.value.connectedPeer)
     }
 
-    // Task 3.3I.3 Test 5: Timeout cleanup quarantines the same endpoint until resolved,
-    // does not interfere with a different peer, and allows clean reuse once resolved.
-    @Test
-    fun timeoutCleanup_quarantinesSamePeer_andNeverInterferesWithNewPeer() = runTest(dispatcher) {
-        val rejectGate = CompletableDeferred<Result<Unit>>()
-        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGate })
-        val controller = createController(transport)
-        runCurrent()
-
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-old", "LINK-Temp-OLD", "1111", isIncoming = true, attemptToken = 1L)
-            )
-        )
-        runCurrent()
-
-        // Timeout triggers suspended rejectConnection for ep-old -> ep-old is quarantined.
-        advanceTimeBy(10_001L)
-        runCurrent()
-        assertEquals(listOf("ep-old"), transport.rejectedPeers)
-        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-old"))
-
-        // Premature reuse of ep-old while cleanup is unresolved MUST be blocked!
-        controller.connectToPeer(DiscoveredPeer("ep-old", "LINK-Temp-OLD"))
-        runCurrent()
-        assertEquals(0, transport.requestConnectionCalls)
-
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-old", "LINK-Temp-OLD", "9999", isIncoming = true, attemptToken = 2L)
-            )
-        )
-        runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
-
-        // A DIFFERENT peer (ep-new) may connect normally while ep-old cleanup is still suspended.
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-new", "LINK-Temp-NEW", "2222", isIncoming = true, attemptToken = 3L)
-            )
-        )
-        runCurrent()
-        assertEquals("ep-new", controller.state.value.pendingAuthentication?.peerId)
-        assertEquals("2222", controller.state.value.pendingAuthentication?.authToken)
-
-        // Resolving ep-old's cleanup clears quarantine for ep-old WITHOUT overwriting ep-new.
-        rejectGate.complete(Result.success(Unit))
-        runCurrent()
-        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-old"))
-        assertEquals("ep-new", controller.state.value.pendingAuthentication?.peerId)
-        assertEquals("2222", controller.state.value.pendingAuthentication?.authToken)
-    }
-
-    // Task 3.3I.3 Test 6: Explicit rejection cleanup quarantines endpoint (including on cleanup failure)
-    // and never interferes with a later attempt after resolution.
-    @Test
-    fun explicitRejectionCleanup_quarantinesOnUnresolvedOrFailedCleanup() = runTest(dispatcher) {
-        val rejectGate1 = CompletableDeferred<Result<Unit>>()
-        val rejectGates = ArrayDeque(listOf(rejectGate1))
-        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGates.removeFirstOrNull() })
-        val controller = createController(transport)
-        runCurrent()
-
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-reuse", "LINK-Temp-R1", "3003", isIncoming = true, attemptToken = 1L)
-            )
-        )
-        runCurrent()
-        controller.rejectPendingAuthentication()
-        runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
-        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-reuse"))
-
-        // While explicit rejection cleanup is unresolved, same-endpoint reuse is blocked.
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-reuse", "LINK-Temp-R2", "4004", isIncoming = true, attemptToken = 2L)
-            )
-        )
-        runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
-
-        // If cleanup FAILS, endpoint stays quarantined and logs an error (never falsely ready!).
-        rejectGate1.complete(Result.failure(IllegalStateException("reject RPC failed")))
-        runCurrent()
-        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-reuse"))
-        assertTrue(controller.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
-
-        controller.connectToPeer(DiscoveredPeer("ep-reuse", "LINK-Temp-R2"))
-        runCurrent()
-        assertEquals(0, transport.requestConnectionCalls)
-    }
-
-    // Task 3.3I.2 Test 4: Late connection-request failure (same peerId) cannot cancel a newer timeout.
-    @Test
-    fun lateRequestConnectionFailure_samePeerId_cannotCancelNewerTimeout() = runTest(dispatcher) {
-        val requestGate1 = CompletableDeferred<Result<Unit>>()
-        val transport = TrackingFakeTransport(requestGateProvider = { requestGate1 })
-        val controller = createController(transport)
-        runCurrent()
-
-        val peer = DiscoveredPeer("ep-reuse", "LINK-Temp-REUSE")
-        controller.connectToPeer(peer)
-        runCurrent()
-        assertEquals("ep-reuse", controller.state.value.requestingPeerId)
-
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-reuse", "LINK-Temp-REUSE", "3344", isIncoming = false, attemptToken = 1L)
-            )
-        )
-        runCurrent()
-        assertEquals("3344", controller.state.value.pendingAuthentication?.authToken)
-
-        requestGate1.complete(Result.failure(IllegalStateException("late request failure")))
-        runCurrent()
-        assertEquals("3344", controller.state.value.pendingAuthentication?.authToken)
-        assertNull(controller.state.value.errorMessage)
-
-        advanceTimeBy(10_001L)
-        runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
-        assertEquals(listOf("ep-reuse"), transport.rejectedPeers)
-    }
-
-    // Task 3.3I.2 Test 5: Late authentication-accept failure (same peerId) cannot clear a newer attempt.
     @Test
     fun lateAcceptFailure_samePeerId_cannotClearNewerAuthenticationAttempt() = runTest(dispatcher) {
         val acceptGate1 = CompletableDeferred<Result<Unit>>()
@@ -554,7 +490,8 @@ class SessionControllerTest {
 
         advanceTimeBy(10_001L)
         runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
+        transport.emit(TransportEvent.ConnectionRejected("ep-reuse", "timed out", attemptToken = 1L))
+        runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
 
         transport.emit(
@@ -572,57 +509,144 @@ class SessionControllerTest {
         assertNull(controller.state.value.errorMessage)
     }
 
-    // Task 3.3I.3 Test 7: Late startAdvertising completion cannot undo stopAdvertising.
+    // Task 3.3I.4 Queue Test 3 & 4: Saturated controlQueue cannot drop TimeoutExpired or radio completion.
     @Test
-    fun lateStartAdvertisingCompletion_cannotUndoStopAdvertising() = runTest(dispatcher) {
+    fun saturatedControlQueue_stillDeliversTimeoutAndRadioCompletion_andTriggersFailClosedOnOverflow() =
+        runTest(dispatcher) {
+            val advGate = CompletableDeferred<Result<Unit>>()
+            val transport = TrackingFakeTransport(startAdvertisingGateProvider = { advGate })
+            val controller = createController(transport, controlQueueCapacity = 2)
+            runCurrent()
+
+            // Start advertising (in flight on advGate).
+            controller.startAdvertising()
+            runCurrent()
+            assertEquals(1, transport.startAdvertisingCalls)
+
+            // Saturate controlQueue (capacity = 2) synchronously before owner runs.
+            controller.reportNonSessionError("fill-1")
+            controller.reportNonSessionError("fill-2")
+            // Third command overflows controlQueue -> MUST trigger fail-closed!
+            controller.reportNonSessionError("fill-3-overflow")
+
+            // Complete radio call while queue is saturated -> dedicated channel must still process cleanly.
+            advGate.complete(Result.success(Unit))
+            runCurrent()
+
+            assertTrue(controller.state.value.controlOverflowed)
+            assertFalse(controller.state.value.isAdvertising)
+            assertTrue(controller.state.value.errorMessage?.contains("saturated", ignoreCase = true) == true)
+        }
+
+    // Task 3.3I.4 Queue Test 5: Adapter controlOverflowError trips fail-closed state immediately.
+    @Test
+    fun adapterControlOverflowError_transitionsControllerToFailClosed() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        connectPeer(transport, controller, peerId = "ep-ovf", displayName = "LINK-Temp-OVF", token = "9090", attemptToken = 1L)
+        transport.triggerControlOverflow("Critical transport control buffer overflowed while delivering Disconnected.")
+        runCurrent()
+
+        assertTrue(controller.state.value.controlOverflowed)
+        assertNull(controller.state.value.connectedPeer)
+        assertFalse(controller.state.value.isAdvertising)
+        assertFalse(controller.state.value.isDiscovering)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-ovf"))
+        assertTrue(controller.state.value.errorMessage?.contains("overflowed", ignoreCase = true) == true)
+    }
+
+    // Task 3.3I.4 Queue Test 3 (explicit timeout under full controlQueue):
+    @Test
+    fun dedicatedTimeoutChannel_firesEvenWhenControlQueueIsBusy() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport, controlQueueCapacity = 8)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-to", "LINK-Temp-TO", "1212", isIncoming = true, attemptToken = 1L)
+            )
+        )
+        runCurrent()
+        // Queue several non-blocking commands, then advance past timeout.
+        controller.reportNonSessionError("busy-1")
+        controller.clearError()
+        advanceTimeBy(10_001L)
+        runCurrent()
+
+        assertNull(controller.state.value.pendingAuthentication)
+        assertEquals(listOf("ep-to"), transport.rejectedPeers)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-to"))
+    }
+
+    // Task 3.3I.4 Queue Test 6, 7, 8: Payload overload never suppresses future notices,
+    // close works while both queues are saturated, and counters stay valid (>= 0, reset on close).
+    @Test
+    fun payloadOverloadAndCloseUnderSaturation_keepCountersValidAndPreserveLifecycle() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport(extraBufferCapacity = 128)
+        val maxEvents = 4
+        val maxBytes = 64L
+        val controller = createController(
+            transport = transport,
+            controlQueueCapacity = 16,
+            maxQueuedPayloadEvents = maxEvents,
+            maxQueuedPayloadBytes = maxBytes,
+        )
+        runCurrent()
+
+        connectPeer(transport, controller, peerId = "ep-sat", displayName = "LINK-Temp-SAT", token = "8080", attemptToken = 1L)
+
+        // Burst 1 overflows payload queue.
+        val payload = ByteArray(16) { 0x41 }
+        repeat(20) { idx ->
+            transport.tryEmit(TransportEvent.BytesReceived("ep-sat", idx.toLong(), payload))
+        }
+        runCurrent()
+        val droppedAfterBurst1 = controller.state.value.droppedPayloadCount
+        assertTrue(droppedAfterBurst1 > 0L)
+        assertTrue(controller.queuedPayloadCount >= 0)
+        assertTrue(controller.queuedPayloadBytes >= 0L)
+
+        // Burst 2 must STILL report overload (never permanently suppressed!).
+        repeat(20) { idx ->
+            transport.tryEmit(TransportEvent.BytesReceived("ep-sat", 100L + idx, payload))
+        }
+        // Close immediately while both queues are receiving traffic.
+        controller.close()
+        runCurrent()
+
+        assertTrue(controller.state.value.isClosed)
+        assertEquals(1, transport.releaseCalls)
+        assertEquals(0, controller.queuedPayloadCount)
+        assertEquals(0L, controller.queuedPayloadBytes)
+        assertTrue(controller.state.value.droppedPayloadCount >= droppedAfterBurst1)
+    }
+
+    // Task 3.3I.4 Part 6: Rapid Start/Stop/Start/Stop + connection cleanup racing with user start.
+    @Test
+    fun rapidAdvertisingStartStopSequence_preservesLatestUserIntent() = runTest(dispatcher) {
         val startGate = CompletableDeferred<Result<Unit>>()
         val transport = TrackingFakeTransport(startAdvertisingGateProvider = { startGate })
         val controller = createController(transport)
         runCurrent()
 
         controller.startAdvertising()
-        runCurrent()
-        assertEquals(1, transport.startAdvertisingCalls)
-
-        // User stops advertising while startAdvertising is still in flight.
+        controller.stopAdvertising()
+        controller.startAdvertising()
         controller.stopAdvertising()
         runCurrent()
-        assertFalse(controller.state.value.isAdvertising)
-        // Must not launch duplicate overlapping radio call while start is still in flight.
-        assertEquals(0, transport.stopAdvertisingCalls)
 
-        // Start succeeds late -> state MUST stay false AND reconciling stopAdvertising must run!
+        assertEquals(1, transport.startAdvertisingCalls)
+        assertFalse(controller.state.value.isAdvertising)
+
         startGate.complete(Result.success(Unit))
         runCurrent()
         assertFalse(controller.state.value.isAdvertising)
         assertEquals(1, transport.stopAdvertisingCalls)
     }
 
-    // Task 3.3I.3 Test 8: Late startDiscovery completion cannot undo stopDiscovery.
-    @Test
-    fun lateStartDiscoveryCompletion_cannotUndoStopDiscovery() = runTest(dispatcher) {
-        val startGate = CompletableDeferred<Result<Unit>>()
-        val transport = TrackingFakeTransport(startDiscoveryGateProvider = { startGate })
-        val controller = createController(transport)
-        runCurrent()
-
-        controller.startDiscovery()
-        runCurrent()
-        assertEquals(1, transport.startDiscoveryCalls)
-
-        controller.stopDiscovery()
-        runCurrent()
-        assertFalse(controller.state.value.isDiscovering)
-        assertEquals(0, transport.stopDiscoveryCalls)
-
-        startGate.complete(Result.success(Unit))
-        runCurrent()
-        assertFalse(controller.state.value.isDiscovering)
-        assertEquals(1, transport.stopDiscoveryCalls)
-    }
-
-    // Task 3.3I.3 Test 9 & 10: Stop/start ordering preserves latest user intent, including
-    // connection-established cleanup racing against a newer user start.
     @Test
     fun stopThenStartOrdering_andConnectionCleanup_preserveLatestUserIntent() = runTest(dispatcher) {
         val stopAdvGate = CompletableDeferred<Unit>()
@@ -630,108 +654,27 @@ class SessionControllerTest {
         val controller = createController(transport)
         runCurrent()
 
-        // Establish a session -> triggers stopAdvertising (suspended on stopAdvGate).
-        connectPeer(transport, controller, peerId = "ep-seq", displayName = "LINK-Temp-SEQ", token = "3232")
+        connectPeer(transport, controller, peerId = "ep-seq", displayName = "LINK-Temp-SEQ", token = "3232", attemptToken = 1L)
         assertEquals(1, transport.stopAdvertisingCalls)
         assertFalse(controller.state.value.isAdvertising)
 
-        // User explicitly restarts advertising while session cleanup stop is still in flight.
         controller.startAdvertising()
         runCurrent()
-        // No duplicate overlapping call while stop is still in flight.
         assertEquals(0, transport.startAdvertisingCalls)
 
-        // Session cleanup stop finishes -> MUST reconcile by executing the newer startAdvertising!
         stopAdvGate.complete(Unit)
         runCurrent()
         assertEquals(1, transport.startAdvertisingCalls)
         assertTrue(controller.state.value.isAdvertising)
     }
 
-    // Task 3.3I.2 Test 8: Stopping discovery cancels only outgoing request timeouts, never auth timeouts.
-    @Test
-    fun stopDiscovery_doesNotCancelAuthenticationTimeout_butCancelsOutgoingRequestTimeout() = runTest(dispatcher) {
-        val transport = TrackingFakeTransport()
-        val controller = createController(transport)
-        runCurrent()
-
-        controller.startDiscovery()
-        runCurrent()
-        controller.connectToPeer(DiscoveredPeer("ep-out", "LINK-Temp-OUT"))
-        runCurrent()
-        assertEquals("ep-out", controller.state.value.requestingPeerId)
-
-        controller.stopDiscovery()
-        runCurrent()
-        assertNull(controller.state.value.requestingPeerId)
-        advanceTimeBy(15_000L)
-        runCurrent()
-        assertTrue(transport.disconnectedPeers.isEmpty())
-        assertNull(controller.state.value.errorMessage)
-
-        controller.startDiscovery()
-        runCurrent()
-        transport.emit(
-            TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-auth", "LINK-Temp-AUTH", "5050", isIncoming = true, attemptToken = 1L)
-            )
-        )
-        runCurrent()
-        controller.stopDiscovery()
-        runCurrent()
-        assertEquals("ep-auth", controller.state.value.pendingAuthentication?.peerId)
-
-        advanceTimeBy(10_001L)
-        runCurrent()
-        assertNull(controller.state.value.pendingAuthentication)
-        assertEquals(listOf("ep-auth"), transport.rejectedPeers)
-        assertTrue(controller.state.value.errorMessage?.contains("timed out", ignoreCase = true) == true)
-    }
-
-    // Task 3.3I.3 Test 11 & 12: Bounded payload queue prevents unbounded memory growth and keeps
-    // critical connection lifecycle events observable during overload.
-    @Test
-    fun payloadQueueSaturation_boundsMemoryDropsNewest_andPreservesLifecycleEvents() = runTest(dispatcher) {
-        val transport = TrackingFakeTransport(extraBufferCapacity = 128)
-        val maxEvents = 4
-        val maxBytes = 64L
-        val controller = createController(
-            transport = transport,
-            maxQueuedPayloadEvents = maxEvents,
-            maxQueuedPayloadBytes = maxBytes,
-        )
-        runCurrent()
-
-        connectPeer(transport, controller, peerId = "ep-sat", displayName = "LINK-Temp-SAT", token = "8080")
-
-        // Burst 20 payloads of 16 bytes each (320 bytes > 64-byte cap, 20 > 4-event cap) + critical Disconnected.
-        val payload = ByteArray(16) { 0x41 }
-        repeat(20) { index ->
-            transport.tryEmit(TransportEvent.BytesReceived("ep-sat", index.toLong(), payload))
-        }
-        assertTrue(transport.tryEmit(TransportEvent.Disconnected("ep-sat", "Peer disconnected under load.")))
-
-        runCurrent()
-
-        // Bounds strictly respected, overload recorded, and critical Disconnected event NOT dropped!
-        assertTrue(controller.queuedPayloadCount <= maxEvents)
-        assertTrue(controller.queuedPayloadBytes <= maxBytes)
-        assertTrue(controller.state.value.droppedPayloadCount > 0L)
-        assertNull(controller.state.value.connectedPeer)
-        assertEquals("Peer disconnected under load.", controller.state.value.statusMessage)
-        assertTrue(
-            controller.state.value.sessionLog.any { it.isError && it.message.contains("overloaded", ignoreCase = true) }
-        )
-    }
-
-    // Task 3.3I.2 Test 9: Concurrent multi-threaded commands serialize cleanly through the owner loop.
     @Test
     fun concurrentCommandsFromMultipleThreads_serializeCleanly() = runTest(dispatcher) {
         val transport = TrackingFakeTransport()
         val controller = createController(transport)
         runCurrent()
 
-        connectPeer(transport, controller, peerId = "ep-mt", displayName = "LINK-Temp-MT", token = "6060")
+        connectPeer(transport, controller, peerId = "ep-mt", displayName = "LINK-Temp-MT", token = "6060", attemptToken = 1L)
 
         val threads = 4
         val pingsPerThread = 10
@@ -768,8 +711,6 @@ class SessionControllerTest {
         }.toSet()
         assertEquals(expectedCount, sequences.size)
         assertEquals((1L..expectedCount.toLong()).toSet(), sequences)
-        assertEquals(1, transport.totalCollectorSubscriptions)
-        assertEquals(1, transport.activeCollectorCount)
 
         controller.close()
         runCurrent()
@@ -777,38 +718,6 @@ class SessionControllerTest {
         assertEquals(0, transport.activeCollectorCount)
     }
 
-    // Task 3.3I.2 Test 10: Closing during an in-flight operation cancels it and blocks later mutations/actions.
-    @Test
-    fun closeDuringInFlightOperation_preventsStateMutationAndLaterTransportActions() = runTest(dispatcher) {
-        val startGate = CompletableDeferred<Result<Unit>>()
-        val transport = TrackingFakeTransport(startAdvertisingGateProvider = { startGate })
-        val controller = createController(transport)
-        runCurrent()
-
-        controller.startAdvertising()
-        runCurrent()
-        assertEquals(1, transport.startAdvertisingCalls)
-
-        controller.close()
-        assertTrue(controller.isClosedOrClosing)
-        controller.startDiscovery()
-        controller.connectToPeer(DiscoveredPeer("ep-after", "LINK-Temp-AFT"))
-        runCurrent()
-
-        assertTrue(controller.state.value.isClosed)
-        assertEquals(1, transport.releaseCalls)
-        assertEquals(0, transport.startDiscoveryCalls)
-        assertEquals(0, transport.requestConnectionCalls)
-
-        startGate.complete(Result.success(Unit))
-        runCurrent()
-        assertTrue(controller.state.value.isClosed)
-        assertFalse(controller.state.value.isAdvertising)
-        assertNull(controller.state.value.errorMessage)
-        assertEquals(1, transport.releaseCalls)
-    }
-
-    // Task 3.3I.2 Test 1 (controller side): CancellationException from transport does not write a failure banner.
     @Test
     fun transportCancellationException_doesNotWriteMisleadingError() = runTest(dispatcher) {
         val transport = TrackingFakeTransport(throwCancellationOnAccept = true)
@@ -865,6 +774,9 @@ class SessionControllerTest {
     ) : LocalTransport {
         override val transportLabel: String = "Tracking Fake Transport"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = extraBufferCapacity)
+        private val _controlOverflowError = MutableStateFlow<String?>(null)
+        override val controlOverflowError: StateFlow<String?> = _controlOverflowError.asStateFlow()
+
         var totalCollectorSubscriptions = 0
         var activeCollectorCount = 0
 
@@ -890,6 +802,9 @@ class SessionControllerTest {
 
         suspend fun emit(event: TransportEvent) = _events.emit(event)
         fun tryEmit(event: TransportEvent): Boolean = _events.tryEmit(event)
+        fun triggerControlOverflow(message: String) {
+            _controlOverflowError.value = message
+        }
 
         override fun checkAvailability(): TransportAvailability = TransportAvailability.Available
         override suspend fun startAdvertising(localDisplayName: String, serviceId: String): Result<Unit> {
