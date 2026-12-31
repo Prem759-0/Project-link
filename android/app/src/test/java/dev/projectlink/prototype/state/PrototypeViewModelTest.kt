@@ -444,6 +444,10 @@ class PrototypeViewModelTest {
         assertEquals("ep-a", vm.uiState.value.connectedPeer?.peerId)
         assertTrue(transport.disconnectedPeers.isEmpty())
 
+        // Confirm peer B's earlier competing rejection finished before testing another competing request.
+        transport.emit(TransportEvent.ConnectionRejected("ep-b", "Rejected."))
+        runCurrent()
+
         transport.emit(TransportEvent.ConnectionInitiated(peerB))
         runCurrent()
         assertEquals("ep-a", vm.uiState.value.connectedPeer?.peerId)

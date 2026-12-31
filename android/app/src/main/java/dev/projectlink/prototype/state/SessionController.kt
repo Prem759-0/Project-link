@@ -114,6 +114,7 @@ class SessionController(
     private enum class CleanupReason {
         ESTABLISHED_DISCONNECT,
         PENDING_AUTH_REJECT,
+        POST_INITIATION_CANCEL,
         PRE_INITIATION_CANCEL,
     }
 
@@ -189,7 +190,10 @@ class SessionController(
             val cleanupId: Long,
             val peerId: String,
             val result: Result<Unit>,
+            val observedTokenAfterRpc: Long? = null,
         ) : Command
+
+        data object CollectorReady : Command
 
         data class SendPing(val requestedAtEpochMs: Long) : Command
         data class SendPingFinished(
@@ -281,10 +285,12 @@ class SessionController(
     private var advertisingOpGen: Long = 0L
     private var advertisingIntent: Boolean = false
     private var advertisingInFlight: Boolean = false
+    private var advertisingAwaitingCollector: Boolean = false
 
     private var discoveryOpGen: Long = 0L
     private var discoveryIntent: Boolean = false
     private var discoveryInFlight: Boolean = false
+    private var discoveryAwaitingCollector: Boolean = false
 
     init {
         ownerScope.launch {
@@ -294,6 +300,16 @@ class SessionController(
             transport.controlOverflowError.collect { overflowMsg ->
                 if (overflowMsg != null && !closeRequested.get()) {
                     triggerFailClosed(overflowMsg)
+                }
+            }
+        }
+        eventsScope.launch {
+            transport.isEventCollectorReady.collect { ready ->
+                if (ready && !closeRequested.get()) {
+                    enqueueControlOrFailClosed(
+                        Command.CollectorReady,
+                        reason = "Control queue saturated during collector readiness signal.",
+                    )
                 }
             }
         }
@@ -754,6 +770,17 @@ class SessionController(
                 }
             }
 
+            Command.CollectorReady -> {
+                if (advertisingAwaitingCollector && advertisingIntent && !advertisingInFlight) {
+                    advertisingAwaitingCollector = false
+                    launchStartAdvertising(advertisingOpGen)
+                }
+                if (discoveryAwaitingCollector && discoveryIntent && !discoveryInFlight) {
+                    discoveryAwaitingCollector = false
+                    launchStartDiscovery(discoveryOpGen)
+                }
+            }
+
             Command.StartAdvertising -> requestStartAdvertising()
             Command.StopAdvertising -> requestStopAdvertising(logStopped = true)
             Command.StartDiscovery -> requestStartDiscovery()
@@ -761,6 +788,18 @@ class SessionController(
 
             is Command.ConnectToPeer -> {
                 if (activeAttempt != null || _state.value.connectedPeer != null) {
+                    return
+                }
+                if (!transport.isEventCollectorReady.value) {
+                    val message = "Transport event collector is not ready yet. Please try again."
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(statusMessage = message, errorMessage = message),
+                            "Blocked connect before transport event collector became ready.",
+                            isError = true,
+                        )
+                    }
                     return
                 }
                 val cleanup = cleaningUpEndpoints[command.peer.id]
@@ -945,7 +984,12 @@ class SessionController(
                         .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
                     if (!closeRequested.get()) {
                         enqueueControlOrFailClosed(
-                            Command.EndpointCleanupRpcFinished(cleanupId, attempt.peerId, result),
+                            Command.EndpointCleanupRpcFinished(
+                                cleanupId = cleanupId,
+                                peerId = attempt.peerId,
+                                result = result,
+                                observedTokenAfterRpc = transport.observedAttemptToken(attempt.peerId),
+                            ),
                             reason = "Control queue saturated during rejectConnection cleanup.",
                         )
                     }
@@ -962,24 +1006,46 @@ class SessionController(
                     onSuccess = {
                         when (existing.reason) {
                             CleanupReason.PRE_INITIATION_CANCEL -> {
-                                // Per official Google docs, disconnecting before onConnectionInitiated()
-                                // produces NO onDisconnected() callback.
-                                cleaningUpEndpoints.remove(command.peerId)
-                                cleanupIdsByPeer.remove(command.peerId)
-                                _state.update { current ->
-                                    appendLog(
-                                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                        "Pre-initiation request cancelled (no onDisconnected callback expected).",
+                                val lateObservedToken = command.observedTokenAfterRpc
+                                if (lateObservedToken != null) {
+                                    // Adapter observed onConnectionInitiated before/during cancel RPC:
+                                    // upgrade to POST_INITIATION_CANCEL and retain quarantine until
+                                    // terminal lifecycle confirmation arrives.
+                                    cleaningUpEndpoints[command.peerId] = existing.copy(
+                                        attemptToken = lateObservedToken,
+                                        reason = CleanupReason.POST_INITIATION_CANCEL,
+                                        state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
                                     )
+                                    _state.update { current ->
+                                        appendLog(
+                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                            "Adapter observed initiation during cancel (token=$lateObservedToken); keeping endpoint quarantined until terminal callback.",
+                                        )
+                                    }
+                                } else {
+                                    // Both before and after cancel RPC, adapter never observed
+                                    // onConnectionInitiated -> no onDisconnected callback expected.
+                                    cleaningUpEndpoints.remove(command.peerId)
+                                    cleanupIdsByPeer.remove(command.peerId)
+                                    _state.update { current ->
+                                        appendLog(
+                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                            "Pre-initiation request cancelled; adapter never observed initiation (no onDisconnected callback expected).",
+                                        )
+                                    }
                                 }
                             }
                             CleanupReason.ESTABLISHED_DISCONNECT,
                             CleanupReason.PENDING_AUTH_REJECT,
+                            CleanupReason.POST_INITIATION_CANCEL,
                             -> {
                                 // Do NOT clear quarantine on RPC return alone; keep awaiting the
                                 // terminal ConnectionLifecycleCallback event.
-                                cleaningUpEndpoints[command.peerId] =
-                                    existing.copy(state = CleanupState.AWAITING_LIFECYCLE_CALLBACK)
+                                val updatedToken = existing.attemptToken ?: command.observedTokenAfterRpc
+                                cleaningUpEndpoints[command.peerId] = existing.copy(
+                                    attemptToken = updatedToken,
+                                    state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
+                                )
                                 _state.update { current ->
                                     appendLog(
                                         current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
@@ -1130,7 +1196,8 @@ class SessionController(
                 val hadConnectedPeer = _state.value.connectedPeer != null
                 val priorAttempt = activeAttempt
                 val peerId = _state.value.connectedPeer?.peerId ?: priorAttempt?.peerId
-                val token = activeTransportAttemptToken ?: priorAttempt?.transportAttemptToken
+                val adapterObservedToken = if (peerId != null) transport.observedAttemptToken(peerId) else null
+                val token = activeTransportAttemptToken ?: priorAttempt?.transportAttemptToken ?: adapterObservedToken
                 cancelAnyTimeout()
                 activeAttempt = null
                 clearPingSession()
@@ -1138,6 +1205,7 @@ class SessionController(
                 val cleanupReason = when {
                     hadConnectedPeer -> CleanupReason.ESTABLISHED_DISCONNECT
                     priorAttempt?.kind == AttemptKind.AUTHENTICATION -> CleanupReason.PENDING_AUTH_REJECT
+                    adapterObservedToken != null -> CleanupReason.POST_INITIATION_CANCEL
                     else -> CleanupReason.PRE_INITIATION_CANCEL
                 }
                 val cleanupId = if (peerId != null) {
@@ -1164,7 +1232,11 @@ class SessionController(
                             },
                             errorMessage = null,
                         ),
-                        "Disconnected from temporary session.",
+                        if (cleanupReason == CleanupReason.POST_INITIATION_CANCEL) {
+                            "Adapter already observed initiation (token=$adapterObservedToken); keeping endpoint quarantined until terminal callback."
+                        } else {
+                            "Disconnected from temporary session."
+                        },
                     )
                 }
                 if (peerId != null && cleanupId != null) {
@@ -1177,7 +1249,12 @@ class SessionController(
                         }
                         if (!closeRequested.get()) {
                             enqueueControlOrFailClosed(
-                                Command.EndpointCleanupRpcFinished(cleanupId, peerId, result),
+                                Command.EndpointCleanupRpcFinished(
+                                    cleanupId = cleanupId,
+                                    peerId = peerId,
+                                    result = result,
+                                    observedTokenAfterRpc = transport.observedAttemptToken(peerId),
+                                ),
                                 reason = "Control queue saturated during disconnect cleanup.",
                             )
                         }
@@ -1206,14 +1283,16 @@ class SessionController(
         }
         activeTimeout = null
         activeAttempt = null
-        val cleanupReason = if (timeout.kind == AttemptKind.AUTHENTICATION) {
-            CleanupReason.PENDING_AUTH_REJECT
-        } else {
-            CleanupReason.PRE_INITIATION_CANCEL
+        val adapterObservedToken = transport.observedAttemptToken(timeout.peerId)
+        val cleanupReason = when {
+            timeout.kind == AttemptKind.AUTHENTICATION -> CleanupReason.PENDING_AUTH_REJECT
+            adapterObservedToken != null -> CleanupReason.POST_INITIATION_CANCEL
+            else -> CleanupReason.PRE_INITIATION_CANCEL
         }
+        val cleanupToken = currentAttempt.transportAttemptToken ?: adapterObservedToken
         val cleanupId = beginEndpointCleanup(
             peerId = timeout.peerId,
-            attemptToken = currentAttempt.transportAttemptToken,
+            attemptToken = cleanupToken,
             reason = cleanupReason,
         )
         _state.update { current ->
@@ -1227,7 +1306,11 @@ class SessionController(
                     statusMessage = timeout.message,
                     errorMessage = timeout.message,
                 ),
-                timeout.message,
+                if (cleanupReason == CleanupReason.POST_INITIATION_CANCEL) {
+                    "${timeout.message} Adapter already observed initiation (token=$adapterObservedToken); keeping quarantined until terminal callback."
+                } else {
+                    timeout.message
+                },
                 isError = true,
             )
         }
@@ -1241,7 +1324,12 @@ class SessionController(
             }
             if (!closeRequested.get()) {
                 enqueueControlOrFailClosed(
-                    Command.EndpointCleanupRpcFinished(cleanupId, timeout.peerId, result),
+                    Command.EndpointCleanupRpcFinished(
+                        cleanupId = cleanupId,
+                        peerId = timeout.peerId,
+                        result = result,
+                        observedTokenAfterRpc = transport.observedAttemptToken(timeout.peerId),
+                    ),
                     reason = "Control queue saturated during timeout cleanup.",
                 )
             }
@@ -1263,6 +1351,13 @@ class SessionController(
         }
         advertisingIntent = true
         val gen = ++advertisingOpGen
+        if (!transport.isEventCollectorReady.value) {
+            advertisingAwaitingCollector = true
+            _state.update { current ->
+                current.copy(statusMessage = "Waiting for transport event collector readiness...")
+            }
+            return
+        }
         if (advertisingInFlight) {
             _state.update { current ->
                 current.copy(statusMessage = "Starting advertising...")
@@ -1354,6 +1449,7 @@ class SessionController(
 
     private fun requestStopAdvertising(logStopped: Boolean) {
         advertisingIntent = false
+        advertisingAwaitingCollector = false
         val gen = ++advertisingOpGen
         _state.update { current ->
             val updated = current.copy(
@@ -1401,6 +1497,13 @@ class SessionController(
         }
         discoveryIntent = true
         val gen = ++discoveryOpGen
+        if (!transport.isEventCollectorReady.value) {
+            discoveryAwaitingCollector = true
+            _state.update { current ->
+                current.copy(statusMessage = "Waiting for transport event collector readiness...")
+            }
+            return
+        }
         if (discoveryInFlight) {
             _state.update { current ->
                 current.copy(statusMessage = "Starting nearby discovery...")
@@ -1497,6 +1600,7 @@ class SessionController(
 
     private fun requestStopDiscovery(cancelOutgoingRequest: Boolean, logStopped: Boolean = true) {
         discoveryIntent = false
+        discoveryAwaitingCollector = false
         val gen = ++discoveryOpGen
         val outgoingAttempt = if (cancelOutgoingRequest) {
             activeAttempt?.takeIf { it.kind == AttemptKind.OUTGOING_REQUEST }
@@ -1537,6 +1641,39 @@ class SessionController(
         discoveryInFlight = false
         if (gen != discoveryOpGen && discoveryIntent) {
             launchStartDiscovery(discoveryOpGen)
+        }
+    }
+
+    private fun rejectAndQuarantineCompetingEndpoint(
+        peerId: String,
+        attemptToken: Long?,
+        logMessage: String,
+    ) {
+        val cleanupId = beginEndpointCleanup(
+            peerId = peerId,
+            attemptToken = attemptToken,
+            reason = CleanupReason.PENDING_AUTH_REJECT,
+        )
+        _state.update { state ->
+            appendLog(
+                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                logMessage,
+            )
+        }
+        launchTransportCall {
+            val result = runTransportCatching { transport.rejectConnection(peerId) }
+                .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+            if (!closeRequested.get()) {
+                enqueueControlOrFailClosed(
+                    Command.EndpointCleanupRpcFinished(
+                        cleanupId = cleanupId,
+                        peerId = peerId,
+                        result = result,
+                        observedTokenAfterRpc = transport.observedAttemptToken(peerId),
+                    ),
+                    reason = "Control queue saturated during competing-endpoint rejection cleanup.",
+                )
+            }
         }
     }
 
@@ -1634,12 +1771,11 @@ class SessionController(
                 }
 
                 if (_state.value.connectedPeer != null) {
-                    launchTransportCall {
-                        runTransportCatching { transport.rejectConnection(auth.peerId) }
-                    }
-                    _state.update { state ->
-                        appendLog(state, "Ignored connection request while already connected.")
-                    }
+                    rejectAndQuarantineCompetingEndpoint(
+                        peerId = auth.peerId,
+                        attemptToken = auth.attemptToken,
+                        logMessage = "Rejected competing connection request while already connected; awaiting terminal callback.",
+                    )
                     return
                 }
 
@@ -1654,14 +1790,17 @@ class SessionController(
                         return
                     }
                     if (existingAttempt.peerId != auth.peerId) {
-                        launchTransportCall {
-                            runTransportCatching { transport.rejectConnection(auth.peerId) }
-                        }
+                        rejectAndQuarantineCompetingEndpoint(
+                            peerId = auth.peerId,
+                            attemptToken = auth.attemptToken,
+                            logMessage = "Rejected competing connection request while authenticating another peer; awaiting terminal callback.",
+                        )
+                        return
                     }
                     _state.update { state ->
                         appendLog(
                             state,
-                            "Rejected competing connection request while authenticating another peer.",
+                            "Ignored competing initiation for endpoint with active authentication.",
                         )
                     }
                     return
@@ -1670,15 +1809,11 @@ class SessionController(
                 if (existingAttempt?.kind == AttemptKind.OUTGOING_REQUEST &&
                     existingAttempt.peerId != auth.peerId
                 ) {
-                    launchTransportCall {
-                        runTransportCatching { transport.rejectConnection(auth.peerId) }
-                    }
-                    _state.update { state ->
-                        appendLog(
-                            state,
-                            "Rejected competing connection request while connecting to another peer.",
-                        )
-                    }
+                    rejectAndQuarantineCompetingEndpoint(
+                        peerId = auth.peerId,
+                        attemptToken = auth.attemptToken,
+                        logMessage = "Rejected competing connection request while connecting to another peer; awaiting terminal callback.",
+                    )
                     return
                 }
 
@@ -1733,12 +1868,35 @@ class SessionController(
                             (activeAttempt?.peerId == event.peer.peerId && !isUnconfirmedCurrentAttempt) ||
                             cleaningUpEndpoints.containsKey(event.peer.peerId)
                     if (!peerInUseByDifferentLifecycle) {
-                        launchTransportCall {
-                            runTransportUnit { transport.disconnectFromPeer(event.peer.peerId) }
+                        val cleanupId = beginEndpointCleanup(
+                            peerId = event.peer.peerId,
+                            attemptToken = event.attemptToken,
+                            reason = CleanupReason.ESTABLISHED_DISCONNECT,
+                        )
+                        _state.update { state ->
+                            appendLog(
+                                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                "Ignored stale or unconfirmed connection-established callback; disconnecting and quarantining endpoint.",
+                            )
                         }
-                    }
-                    _state.update { state ->
-                        appendLog(state, "Ignored stale or unconfirmed connection-established callback.")
+                        launchTransportCall {
+                            val result = runTransportCatching { transport.disconnectFromPeer(event.peer.peerId) }
+                            if (!closeRequested.get()) {
+                                enqueueControlOrFailClosed(
+                                    Command.EndpointCleanupRpcFinished(
+                                        cleanupId = cleanupId,
+                                        peerId = event.peer.peerId,
+                                        result = result,
+                                        observedTokenAfterRpc = transport.observedAttemptToken(event.peer.peerId),
+                                    ),
+                                    reason = "Control queue saturated during stale established cleanup.",
+                                )
+                            }
+                        }
+                    } else {
+                        _state.update { state ->
+                            appendLog(state, "Ignored stale or unconfirmed connection-established callback.")
+                        }
                     }
                     return
                 }
@@ -1772,7 +1930,9 @@ class SessionController(
             }
 
             is TransportEvent.ConnectionRejected -> {
-                if (cleaningUpEndpoints[event.peerId]?.reason == CleanupReason.PENDING_AUTH_REJECT &&
+                val cleanupReason = cleaningUpEndpoints[event.peerId]?.reason
+                if ((cleanupReason == CleanupReason.PENDING_AUTH_REJECT ||
+                        cleanupReason == CleanupReason.POST_INITIATION_CANCEL) &&
                     tryConfirmCleanupFromLifecycle(event.peerId, event.attemptToken, "ConnectionRejected")
                 ) {
                     return
@@ -1806,7 +1966,9 @@ class SessionController(
             }
 
             is TransportEvent.ConnectionFailed -> {
-                if (cleaningUpEndpoints[event.peerId]?.reason == CleanupReason.PENDING_AUTH_REJECT &&
+                val cleanupReason = cleaningUpEndpoints[event.peerId]?.reason
+                if ((cleanupReason == CleanupReason.PENDING_AUTH_REJECT ||
+                        cleanupReason == CleanupReason.POST_INITIATION_CANCEL) &&
                     tryConfirmCleanupFromLifecycle(event.peerId, event.attemptToken, "ConnectionFailed")
                 ) {
                     return
@@ -2112,8 +2274,10 @@ class SessionController(
         activeSessionErrorMessage = null
         advertisingIntent = false
         advertisingInFlight = false
+        advertisingAwaitingCollector = false
         discoveryIntent = false
         discoveryInFlight = false
+        discoveryAwaitingCollector = false
         queuedPayloadCountCounter.set(0)
         queuedPayloadBytesCounter.set(0L)
         if (releasedOnce.compareAndSet(false, true)) {

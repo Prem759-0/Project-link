@@ -29,6 +29,7 @@ import dev.projectlink.prototype.transport.TransportEvent
 import dev.projectlink.prototype.transport.runTransportCatching
 import dev.projectlink.prototype.transport.runTransportUnit
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +37,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -80,37 +84,56 @@ internal suspend fun <T> awaitTaskOutcome(
 }
 
 /**
- * Bounded, fail-closed emitter for critical transport control/lifecycle events.
+ * Bounded, fail-closed retained emitter for critical transport control/lifecycle events.
+ *
+ * Uses a bounded [Channel] (single-consumer retained queue) rather than a `replay = 0`
+ * `MutableSharedFlow`, because `MutableSharedFlow.tryEmit()` drops events and returns `true`
+ * when no collector has subscribed yet.
  *
  * Guarantees:
- * - Uses [BufferOverflow.SUSPEND] so [tryEmit] NEVER silently evicts an older critical event
- *   (unlike `DROP_OLDEST`).
+ * - Events emitted before subscription are retained up to [capacity] in FIFO order.
+ * - Never silently evicts older critical events.
  * - If the buffer is full when [emit] is called, latches a sticky [overflowError] message so
- *   `SessionController` can halt the session safely instead of silently diverging.
- * - Does NOT claim that `tryEmit` guarantees delivery when saturated.
+ *   `SessionController` halts safely instead of silently diverging.
+ * - Exposes explicit [isCollectorReady] state while the single consumer is subscribed.
  */
 internal class BoundedControlEventEmitter<T>(
     capacity: Int,
 ) {
-    private val _events = MutableSharedFlow<T>(
-        replay = 0,
-        extraBufferCapacity = capacity,
+    private val channel = Channel<T>(
+        capacity = capacity,
         onBufferOverflow = BufferOverflow.SUSPEND,
     )
-    val events: Flow<T> = _events.asSharedFlow()
+    private val _isCollectorReady = MutableStateFlow(false)
+    val isCollectorReady: StateFlow<Boolean> = _isCollectorReady.asStateFlow()
 
     private val _overflowError = MutableStateFlow<String?>(null)
     val overflowError: StateFlow<String?> = _overflowError.asStateFlow()
 
+    private val closed = AtomicBoolean(false)
+
+    val events: Flow<T> = channel
+        .receiveAsFlow()
+        .onStart { _isCollectorReady.value = true }
+        .onCompletion { _isCollectorReady.value = false }
+
     fun emit(event: T, label: String): Boolean {
-        val accepted = _events.tryEmit(event)
-        if (!accepted) {
+        if (closed.get()) return false
+        val result = channel.trySend(event)
+        if (result.isFailure && !closed.get()) {
             _overflowError.compareAndSet(
                 null,
                 "Critical transport control buffer overflowed while delivering $label; session halted safely.",
             )
+            return false
         }
-        return accepted
+        return result.isSuccess
+    }
+
+    fun close() {
+        if (closed.compareAndSet(false, true)) {
+            channel.close()
+        }
     }
 }
 
@@ -166,10 +189,13 @@ class NearbyConnectionsAdapter(
         _payloadEvents.asSharedFlow(),
     )
     override val controlOverflowError: StateFlow<String?> = controlEmitter.overflowError
+    override val isEventCollectorReady: StateFlow<Boolean> = controlEmitter.isCollectorReady
 
     private val knownEndpointNames = ConcurrentHashMap<String, String>()
     private val activeAttemptTokens = ConcurrentHashMap<String, Long>()
     private val nextAttemptToken = AtomicLong(1L)
+
+    override fun observedAttemptToken(peerId: String): Long? = activeAttemptTokens[peerId]
 
     private val strategy: Strategy = Strategy.P2P_POINT_TO_POINT
 
@@ -478,6 +504,7 @@ class NearbyConnectionsAdapter(
 
     override fun release() {
         if (!released.compareAndSet(false, true)) return
+        controlEmitter.close()
         runCatching { connectionsClient.stopAdvertising() }
         runCatching { connectionsClient.stopDiscovery() }
         runCatching { connectionsClient.stopAllEndpoints() }

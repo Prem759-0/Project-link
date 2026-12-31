@@ -106,16 +106,12 @@ class TransportCancellationTest {
         assertEquals("first", deferred.await())
     }
 
-    // Task 3.3I.4 Test 1 & 2: Saturating the adapter control-event buffer must NOT silently evict
-    // older critical events and must trip the sticky fail-closed overflow error.
+    // Task 3.3I.5 Test 17, 19, 20: Events emitted before subscription are retained in FIFO order,
+    // saturation never evicts older critical events and trips fail-closed overflow, and close is safe.
     @Test
-    fun boundedControlEventEmitter_doesNotDropOldest_andTripsOverflowOnConnectionInitiated() = runTest {
+    fun boundedControlEventEmitter_retainsPreSubscriptionEvents_andTripsOverflowOnConnectionInitiated() = runTest {
         val emitter = BoundedControlEventEmitter<TransportEvent>(capacity = 2)
-        val collected = mutableListOf<TransportEvent>()
-        val collectorJob = launch {
-            emitter.events.collect { collected.add(it) }
-        }
-        runCurrent()
+        assertFalse(emitter.isCollectorReady.value)
 
         val e1 = TransportEvent.PeerFound(DiscoveredPeer("ep-1", "One"))
         val e2 = TransportEvent.PeerFound(DiscoveredPeer("ep-2", "Two"))
@@ -123,6 +119,7 @@ class TransportCancellationTest {
             PendingAuthentication("ep-3", "Three", "1234", isIncoming = true, attemptToken = 1L)
         )
 
+        // Emit BEFORE any subscriber attaches: e1 and e2 MUST be retained (never dropped).
         assertTrue(emitter.emit(e1, "PeerFound"))
         assertTrue(emitter.emit(e2, "PeerFound"))
         assertNull(emitter.overflowError.value)
@@ -133,20 +130,21 @@ class TransportCancellationTest {
         assertNotNull(emitter.overflowError.value)
         assertTrue(emitter.overflowError.value!!.contains("ConnectionInitiated"))
 
-        runCurrent()
-        assertEquals(listOf(e1, e2), collected)
-        collectorJob.cancel()
-    }
-
-    @Test
-    fun boundedControlEventEmitter_tripsOverflowOnDisconnectedWithoutEvictingOlderEvents() = runTest {
-        val emitter = BoundedControlEventEmitter<TransportEvent>(capacity = 2)
         val collected = mutableListOf<TransportEvent>()
         val collectorJob = launch {
             emitter.events.collect { collected.add(it) }
         }
         runCurrent()
+        assertTrue(emitter.isCollectorReady.value)
+        assertEquals(listOf(e1, e2), collected)
 
+        collectorJob.cancelAndJoin()
+        assertFalse(emitter.isCollectorReady.value)
+    }
+
+    @Test
+    fun boundedControlEventEmitter_tripsOverflowOnDisconnectedWithoutEvictingOlderEvents() = runTest {
+        val emitter = BoundedControlEventEmitter<TransportEvent>(capacity = 2)
         val e1 = TransportEvent.ConnectionInitiated(
             PendingAuthentication("ep-1", "One", "1111", isIncoming = true, attemptToken = 1L)
         )
@@ -159,8 +157,25 @@ class TransportCancellationTest {
         assertNotNull(emitter.overflowError.value)
         assertTrue(emitter.overflowError.value!!.contains("Disconnected"))
 
+        val collected = mutableListOf<TransportEvent>()
+        val collectorJob = launch {
+            emitter.events.collect { collected.add(it) }
+        }
         runCurrent()
         assertEquals(listOf(e1, e2), collected)
         collectorJob.cancel()
+    }
+
+    @Test
+    fun boundedControlEventEmitter_closeWhileBufferedIsSafeAndDoesNotTripOverflow() = runTest {
+        val emitter = BoundedControlEventEmitter<TransportEvent>(capacity = 2)
+        val e1 = TransportEvent.PeerFound(DiscoveredPeer("ep-1", "One"))
+        assertTrue(emitter.emit(e1, "PeerFound"))
+
+        emitter.close()
+        assertNull(emitter.overflowError.value)
+        // Emitting after close is a safe no-op without falsely tripping overflow.
+        assertFalse(emitter.emit(TransportEvent.PeerLost("ep-1"), "PeerLost"))
+        assertNull(emitter.overflowError.value)
     }
 }

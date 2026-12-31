@@ -119,6 +119,7 @@ sealed interface TransportEvent {
  * without rewriting Compose screens or state management.
  */
 private val NO_CONTROL_OVERFLOW: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
+private val ALWAYS_COLLECTOR_READY: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
 interface LocalTransport {
     val transportLabel: String
@@ -131,6 +132,22 @@ interface LocalTransport {
      */
     val controlOverflowError: StateFlow<String?>
         get() = NO_CONTROL_OVERFLOW
+
+    /**
+     * Explicit subscriber-readiness signal for the transport's single critical-event consumer.
+     * Callback-producing radio operations are gated until this becomes `true`.
+     */
+    val isEventCollectorReady: StateFlow<Boolean>
+        get() = ALWAYS_COLLECTOR_READY
+
+    /**
+     * Returns the adapter-observed active attempt token for [peerId] if the adapter has already
+     * observed `onConnectionInitiated()` for that endpoint and has not yet observed a terminal
+     * lifecycle callback (`onConnectionResult` failure/rejection or `onDisconnected`).
+     *
+     * Returns `null` when no initiated lifecycle has been observed for [peerId].
+     */
+    fun observedAttemptToken(peerId: String): Long? = null
 
     fun checkAvailability(): TransportAvailability
 

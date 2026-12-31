@@ -736,6 +736,228 @@ class SessionControllerTest {
         assertNull(controller.state.value.errorMessage)
     }
 
+    // Task 3.3I.5 Tests 1–5 & 7: Adapter observed onConnectionInitiated BEFORE controller processed it,
+    // timeout runs first -> endpoint MUST remain quarantined until matching terminal callback (never released on void disconnect).
+    @Test
+    fun timeoutBeforeQueuedConnectionInitiated_keepsQuarantineUsingAdapterObservedToken() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-race", "LINK-Temp-RACE"))
+        runCurrent()
+        assertEquals("ep-race", controller.state.value.requestingPeerId)
+
+        // Simulate adapter observing onConnectionInitiated (assigns token 42) right before timeout fires,
+        // WITHOUT letting SessionController dequeue ConnectionInitiated first!
+        transport.setObservedAttemptToken("ep-race", 42L)
+        advanceTimeBy(10_001L)
+        runCurrent()
+
+        // Timeout ran while activeAttempt was still OUTGOING_REQUEST, yet adapter observed token 42 ->
+        // disconnectFromEndpoint() returned, and ep-race MUST remain quarantined!
+        assertEquals(listOf("ep-race"), transport.disconnectedPeers)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-race"))
+        assertTrue(
+            controller.state.value.sessionLog.any { it.message.contains("token=42") }
+        )
+
+        // Delayed ConnectionInitiated (token 42) arrives now -> MUST be ignored by quarantine.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-race", "LINK-Temp-RACE", "4242", isIncoming = false, attemptToken = 42L)
+            )
+        )
+        runCurrent()
+        assertNull(controller.state.value.pendingAuthentication)
+
+        // Same-peer reconnect is blocked while quarantine is unresolved.
+        controller.connectToPeer(DiscoveredPeer("ep-race", "LINK-Temp-RACE"))
+        runCurrent()
+        assertEquals(1, transport.requestConnectionCalls)
+
+        // Stale terminal callback (wrong token) does NOT release quarantine.
+        transport.emit(TransportEvent.Disconnected("ep-race", "stale", attemptToken = 41L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-race"))
+
+        // Matching terminal callback (token 42) releases quarantine cleanly.
+        transport.clearObservedAttemptToken("ep-race")
+        transport.emit(TransportEvent.Disconnected("ep-race", "confirmed", attemptToken = 42L))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-race"))
+    }
+
+    // Task 3.3I.5 Test 7: Failed disconnect RPC on pre-initiation cancel keeps endpoint quarantined.
+    @Test
+    fun preInitiationDisconnectFailure_keepsEndpointQuarantined() = runTest(dispatcher) {
+        val disconnectGate = CompletableDeferred<Unit>()
+        val transport = TrackingFakeTransport(
+            disconnectGateProvider = { disconnectGate },
+            throwOnDisconnect = true,
+        )
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-df", "LINK-Temp-DF"))
+        runCurrent()
+
+        controller.disconnect()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-df"))
+
+        disconnectGate.complete(Unit)
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-df"))
+        assertTrue(controller.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+    }
+
+    // Task 3.3I.5 Tests 8–12: Competing endpoints while connected or authenticating are quarantined
+    // until terminal callback, leaving the unrelated active peer session unaffected.
+    @Test
+    fun competingEndpoints_areQuarantinedUntilTerminalCallback_withoutAffectingActivePeer() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        // Case A: Peer A is CONNECTED, competing Peer B initiates.
+        connectPeer(transport, controller, peerId = "ep-a", displayName = "LINK-Temp-A", token = "1111", attemptToken = 1L)
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-b", "LINK-Temp-B", "2222", isIncoming = true, attemptToken = 20L)
+            )
+        )
+        runCurrent()
+
+        // Peer B reject Task completed, but terminal ConnectionRejected has NOT arrived -> stays quarantined!
+        assertEquals(listOf("ep-b"), transport.rejectedPeers)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-b"))
+        // Peer A stays completely unaffected.
+        assertEquals("ep-a", controller.state.value.connectedPeer?.peerId)
+
+        // Reuse of Peer B is blocked until terminal callback arrives.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-b", "LINK-Temp-B2", "3333", isIncoming = true, attemptToken = 21L)
+            )
+        )
+        runCurrent()
+        assertEquals(listOf("ep-b"), transport.rejectedPeers)
+        assertEquals("ep-a", controller.state.value.connectedPeer?.peerId)
+
+        // Terminal ConnectionRejected for Peer B (token 20) clears only Peer B's quarantine.
+        transport.emit(TransportEvent.ConnectionRejected("ep-b", "rejected", attemptToken = 20L))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-b"))
+        assertEquals("ep-a", controller.state.value.connectedPeer?.peerId)
+
+        // Disconnect Peer A and confirm.
+        controller.disconnect()
+        runCurrent()
+        transport.emit(TransportEvent.Disconnected("ep-a", "done", attemptToken = 1L))
+        runCurrent()
+
+        // Case B: Peer C is AUTHENTICATING, competing Peer D initiates.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-c", "LINK-Temp-C", "4444", isIncoming = true, attemptToken = 30L)
+            )
+        )
+        runCurrent()
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-d", "LINK-Temp-D", "5555", isIncoming = true, attemptToken = 40L)
+            )
+        )
+        runCurrent()
+
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+        assertEquals("ep-c", controller.state.value.pendingAuthentication?.peerId)
+        assertEquals("4444", controller.state.value.pendingAuthentication?.authToken)
+
+        // Stale terminal callback for Peer D (wrong token) does NOT release quarantine.
+        transport.emit(TransportEvent.ConnectionRejected("ep-d", "stale", attemptToken = 39L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+
+        // Matching terminal callback releases Peer D without touching Peer C.
+        transport.emit(TransportEvent.ConnectionRejected("ep-d", "rejected", attemptToken = 40L))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+        assertEquals("ep-c", controller.state.value.pendingAuthentication?.peerId)
+    }
+
+    // Task 3.3I.5 Tests 13–16: Stale ConnectionEstablished triggers tracked quarantine cleanup,
+    // blocks same-peer overlap, cannot harm a newer session, and releases only on matching callback.
+    @Test
+    fun staleConnectionEstablished_triggersTrackedQuarantineCleanup() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        // Unmatched stale ConnectionEstablished arrives while idle.
+        transport.emit(
+            TransportEvent.ConnectionEstablished(
+                ConnectedPeer("ep-stale", "LINK-Temp-STALE"),
+                attemptToken = 77L,
+            )
+        )
+        runCurrent()
+
+        assertEquals(listOf("ep-stale"), transport.disconnectedPeers)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-stale"))
+        assertNull(controller.state.value.connectedPeer)
+
+        // Same-peer attempt MUST be blocked while stale cleanup is unresolved.
+        controller.connectToPeer(DiscoveredPeer("ep-stale", "LINK-Temp-STALE"))
+        runCurrent()
+        assertEquals(0, transport.requestConnectionCalls)
+
+        // Different peer can connect cleanly while ep-stale is quarantined.
+        connectPeer(transport, controller, peerId = "ep-fresh", displayName = "LINK-Temp-FRESH", token = "8888", attemptToken = 88L)
+
+        // Stale disconnect with wrong token does NOT clear ep-stale quarantine or touch ep-fresh.
+        transport.emit(TransportEvent.Disconnected("ep-stale", "wrong token", attemptToken = 76L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-stale"))
+        assertEquals("ep-fresh", controller.state.value.connectedPeer?.peerId)
+
+        // Matching disconnect releases ONLY ep-stale's quarantine; ep-fresh remains connected.
+        transport.emit(TransportEvent.Disconnected("ep-stale", "confirmed", attemptToken = 77L))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-stale"))
+        assertEquals("ep-fresh", controller.state.value.connectedPeer?.peerId)
+    }
+
+    // Task 3.3I.5 Test 18: Radio start operations wait for explicit collector readiness.
+    @Test
+    fun radioOperations_waitForEventCollectorReadiness() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport(initialCollectorReady = false)
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startAdvertising()
+        controller.startDiscovery()
+        runCurrent()
+        // Not started before collector readiness is confirmed.
+        assertEquals(0, transport.startAdvertisingCalls)
+        assertEquals(0, transport.startDiscoveryCalls)
+        assertFalse(controller.state.value.isAdvertising)
+        assertFalse(controller.state.value.isDiscovering)
+
+        // Once collector reports ready, deferred intents launch cleanly.
+        transport.setCollectorReady(true)
+        runCurrent()
+        assertEquals(1, transport.startAdvertisingCalls)
+        assertEquals(1, transport.startDiscoveryCalls)
+        assertTrue(controller.state.value.isAdvertising)
+        assertTrue(controller.state.value.isDiscovering)
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
         transport: TrackingFakeTransport,
         controller: SessionController,
@@ -764,18 +986,35 @@ class SessionControllerTest {
 
     private class TrackingFakeTransport(
         extraBufferCapacity: Int = 32,
+        initialCollectorReady: Boolean = true,
         private val startAdvertisingGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
         private val stopAdvertisingGateProvider: (() -> CompletableDeferred<Unit>?)? = null,
         private val startDiscoveryGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
         private val requestGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
         private val acceptGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
         private val rejectGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
+        private val disconnectGateProvider: (() -> CompletableDeferred<Unit>?)? = null,
         private val throwCancellationOnAccept: Boolean = false,
+        private val throwOnDisconnect: Boolean = false,
     ) : LocalTransport {
         override val transportLabel: String = "Tracking Fake Transport"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = extraBufferCapacity)
         private val _controlOverflowError = MutableStateFlow<String?>(null)
         override val controlOverflowError: StateFlow<String?> = _controlOverflowError.asStateFlow()
+        private val _isEventCollectorReady = MutableStateFlow(initialCollectorReady)
+        override val isEventCollectorReady: StateFlow<Boolean> = _isEventCollectorReady.asStateFlow()
+        private val observedTokens = mutableMapOf<String, Long>()
+
+        override fun observedAttemptToken(peerId: String): Long? = observedTokens[peerId]
+        fun setObservedAttemptToken(peerId: String, token: Long) {
+            observedTokens[peerId] = token
+        }
+        fun clearObservedAttemptToken(peerId: String) {
+            observedTokens.remove(peerId)
+        }
+        fun setCollectorReady(ready: Boolean) {
+            _isEventCollectorReady.value = ready
+        }
 
         var totalCollectorSubscriptions = 0
         var activeCollectorCount = 0
@@ -846,6 +1085,8 @@ class SessionControllerTest {
         }
         override suspend fun disconnectFromPeer(peerId: String) {
             disconnectedPeers.add(peerId)
+            disconnectGateProvider?.invoke()?.await()
+            if (throwOnDisconnect) throw IllegalStateException("disconnect RPC failed")
         }
         override fun release() {
             releaseCalls++
