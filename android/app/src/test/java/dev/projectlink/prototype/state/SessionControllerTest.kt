@@ -1111,6 +1111,164 @@ class SessionControllerTest {
         runCurrent()
     }
 
+    // Task 3.3I.7 Tests 1, 2, 4: Terminal ConnectionRejected arriving BEFORE rejectConnection Task
+    // completes keeps endpoint quarantined until BOTH signals succeed.
+    @Test
+    fun rejectTerminalBeforeTaskCompletion_staysQuarantinedUntilBothSignalsSatisfied() = runTest(dispatcher) {
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-2sig-rej", "LINK-Temp-R", "1234", isIncoming = true, attemptToken = 5L)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-rej"))
+
+        // Terminal ConnectionRejected arrives FIRST while rejectConnection Task is still suspended!
+        transport.emit(TransportEvent.ConnectionRejected("ep-2sig-rej", "rejected", attemptToken = 5L))
+        runCurrent()
+
+        // MUST remain quarantined awaiting Task completion!
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-rej"))
+        assertTrue(
+            controller.state.value.sessionLog.any { it.message.contains("awaiting cleanup RPC completion", ignoreCase = true) }
+        )
+
+        // Same-peer reconnect MUST remain blocked before Task completes.
+        controller.connectToPeer(DiscoveredPeer("ep-2sig-rej", "LINK-Temp-R"))
+        runCurrent()
+        assertEquals(0, transport.requestConnectionCalls)
+
+        // Now Task succeeds -> BOTH conditions satisfied -> quarantine released!
+        rejectGate.complete(Result.success(Unit))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-rej"))
+    }
+
+    // Task 3.3I.7 Test 5: Reject Task failing AFTER terminal callback MUST retain quarantine as FAILED.
+    @Test
+    fun rejectTaskFailureAfterTerminalCallback_retainsQuarantineFailed() = runTest(dispatcher) {
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-2sig-fail", "LINK-Temp-F", "2345", isIncoming = true, attemptToken = 6L)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+
+        // Terminal callback arrives first.
+        transport.emit(TransportEvent.ConnectionRejected("ep-2sig-fail", "rejected", attemptToken = 6L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-fail"))
+
+        // Task subsequently fails -> MUST stay quarantined as FAILED!
+        rejectGate.complete(Result.failure(IllegalStateException("reject RPC failed")))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-fail"))
+        assertTrue(controller.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+
+        controller.connectToPeer(DiscoveredPeer("ep-2sig-fail", "LINK-Temp-F"))
+        runCurrent()
+        assertEquals(0, transport.requestConnectionCalls)
+    }
+
+    // Task 3.3I.7 Tests 6 & 7: Disconnected arriving BEFORE disconnectFromPeer completes stays
+    // quarantined until disconnect RPC also completes.
+    @Test
+    fun disconnectCallbackBeforeRpcCompletion_staysQuarantinedUntilBothSatisfied() = runTest(dispatcher) {
+        val disconnectGate = CompletableDeferred<Unit>()
+        val transport = TrackingFakeTransport(disconnectGateProvider = { disconnectGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        connectPeer(transport, controller, peerId = "ep-2sig-dc", displayName = "LINK-Temp-DC", token = "3456", attemptToken = 7L)
+        controller.disconnect()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-dc"))
+
+        // onDisconnected arrives BEFORE disconnectFromPeer returns -> MUST stay quarantined!
+        transport.emit(TransportEvent.Disconnected("ep-2sig-dc", "disconnected", attemptToken = 7L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-dc"))
+
+        // Completing disconnect RPC satisfies the second signal -> releases quarantine!
+        disconnectGate.complete(Unit)
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-dc"))
+    }
+
+    // Task 3.3I.7 Test 11: Conflicting newer terminal callback token during cleanup marks AMBIGUOUS_BLOCKED.
+    @Test
+    fun conflictingNewerTerminalCallbackTokenDuringCleanup_marksAmbiguousBlocked() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-amb-term", "LINK-Temp-AT", "4567", isIncoming = true, attemptToken = 10L)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb-term"))
+
+        // Strictly newer token 11 arrives while cleaning up token 10 -> AMBIGUOUS_BLOCKED!
+        transport.emit(TransportEvent.ConnectionRejected("ep-amb-term", "newer token?", attemptToken = 11L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb-term"))
+        assertTrue(controller.state.value.errorMessage?.contains("AMBIGUOUS_BLOCKED") == true)
+
+        // Even original token 10 arriving afterwards MUST NOT clear AMBIGUOUS_BLOCKED.
+        transport.emit(TransportEvent.ConnectionRejected("ep-amb-term", "original rejected", attemptToken = 10L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb-term"))
+    }
+
+    // Task 3.3I.7 Test 12: Closing controller while cleanup RPC and terminal callback are pending shuts down cleanly.
+    @Test
+    fun closeWhileCleanupRpcAndCallbackPending_shutsDownCleanly() = runTest(dispatcher) {
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-close-clean", "LINK-Temp-CC", "5678", isIncoming = true, attemptToken = 12L)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-close-clean"))
+
+        controller.close()
+        runCurrent()
+        assertTrue(controller.state.value.isClosed)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
+        assertEquals(1, transport.releaseCalls)
+
+        // Late RPC completion after close must be harmless.
+        rejectGate.complete(Result.success(Unit))
+        runCurrent()
+        assertTrue(controller.state.value.isClosed)
+        assertEquals(1, transport.releaseCalls)
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
         transport: TrackingFakeTransport,
         controller: SessionController,

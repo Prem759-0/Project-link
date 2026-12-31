@@ -120,6 +120,7 @@ class SessionController(
 
     private enum class CleanupState {
         AWAITING_RPC_AND_CALLBACK,
+        AWAITING_RPC_COMPLETION,
         AWAITING_LIFECYCLE_CALLBACK,
         FAILED,
         AMBIGUOUS_BLOCKED,
@@ -130,6 +131,8 @@ class SessionController(
         val attemptToken: Long?,
         val reason: CleanupReason,
         val state: CleanupState,
+        val rpcSucceeded: Boolean = false,
+        val terminalConfirmed: Boolean = false,
     )
 
     private data class ConnectionAttempt(
@@ -809,6 +812,8 @@ class SessionController(
                         CleanupState.AMBIGUOUS_BLOCKED ->
                             "Endpoint lifecycle became ambiguous; blocked until controller closure."
                         CleanupState.FAILED -> "Endpoint cleanup failed earlier; refusing unsafe reuse."
+                        CleanupState.AWAITING_RPC_COMPLETION ->
+                            "Terminal callback received; awaiting cleanup operation completion before reusing this device."
                         CleanupState.AWAITING_LIFECYCLE_CALLBACK ->
                             "Awaiting terminal disconnect/reject confirmation before reusing this device."
                         CleanupState.AWAITING_RPC_AND_CALLBACK ->
@@ -1016,10 +1021,11 @@ class SessionController(
                                 if (lateObservedToken != null) {
                                     // Adapter observed onConnectionInitiated before/during cancel RPC:
                                     // upgrade to POST_INITIATION_CANCEL and retain quarantine until
-                                    // terminal lifecycle confirmation arrives.
+                                    // matching terminal lifecycle confirmation arrives.
                                     cleaningUpEndpoints[command.peerId] = existing.copy(
                                         attemptToken = lateObservedToken,
                                         reason = CleanupReason.POST_INITIATION_CANCEL,
+                                        rpcSucceeded = true,
                                         state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
                                     )
                                     _state.update { current ->
@@ -1036,7 +1042,7 @@ class SessionController(
                                     _state.update { current ->
                                         appendLog(
                                             current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Pre-initiation request cancelled; adapter never observed initiation (no onDisconnected callback expected).",
+                                            "Pre-initiation request cancelled; adapter never observed initiation (no onDisconnected callback expected; null snapshots do not prove platform callback draining).",
                                         )
                                     }
                                 }
@@ -1053,28 +1059,44 @@ class SessionController(
                                     markCleanupAmbiguous(
                                         peerId = command.peerId,
                                         existing = existing,
-                                        message = "Conflicting lifecycle token observed after cleanup RPC (${observedAfter} vs ${existing.attemptToken}); endpoint blocked until closure.",
+                                        message = "Conflicting lifecycle token observed after cleanup RPC ($observedAfter vs ${existing.attemptToken}); endpoint blocked until closure.",
                                     )
                                     return@fold
                                 }
-                                // Do NOT clear quarantine on RPC return alone; keep awaiting the
-                                // terminal ConnectionLifecycleCallback event.
                                 val updatedToken = existing.attemptToken ?: observedAfter
-                                cleaningUpEndpoints[command.peerId] = existing.copy(
-                                    attemptToken = updatedToken,
-                                    state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
-                                )
-                                _state.update { current ->
-                                    appendLog(
-                                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                        "Cleanup RPC completed (${existing.reason.name.lowercase()}); awaiting terminal lifecycle callback.",
+                                if (existing.terminalConfirmed) {
+                                    // Both signals satisfied: RPC succeeded AND terminal callback was already observed.
+                                    cleaningUpEndpoints.remove(command.peerId)
+                                    cleanupIdsByPeer.remove(command.peerId)
+                                    _state.update { current ->
+                                        appendLog(
+                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                            "Endpoint cleanup completed: both RPC success and matching terminal callback confirmed.",
+                                        )
+                                    }
+                                } else {
+                                    // Do NOT clear quarantine on RPC return alone; keep awaiting terminal callback.
+                                    cleaningUpEndpoints[command.peerId] = existing.copy(
+                                        attemptToken = updatedToken,
+                                        rpcSucceeded = true,
+                                        state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
                                     )
+                                    _state.update { current ->
+                                        appendLog(
+                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                            "Cleanup RPC completed (${existing.reason.name.lowercase()}); awaiting terminal lifecycle callback.",
+                                        )
+                                    }
                                 }
                             }
                         }
                     },
                     onFailure = { error ->
-                        cleaningUpEndpoints[command.peerId] = existing.copy(state = CleanupState.FAILED)
+                        // Retain quarantine on RPC failure even if a terminal callback was already observed.
+                        cleaningUpEndpoints[command.peerId] = existing.copy(
+                            rpcSucceeded = false,
+                            state = CleanupState.FAILED,
+                        )
                         val message = "Endpoint cleanup failed (${existing.reason.name.lowercase()}): ${error.message ?: "unknown"}."
                         _state.update { current ->
                             activeSessionErrorMessage = null
@@ -1791,17 +1813,41 @@ class SessionController(
         if (cleanup.state == CleanupState.FAILED || cleanup.state == CleanupState.AMBIGUOUS_BLOCKED) {
             return false
         }
+        // Strictly newer token while cleaning up an older lifecycle is genuinely ambiguous.
+        if (cleanup.attemptToken != null && eventToken != null && eventToken > cleanup.attemptToken) {
+            markCleanupAmbiguous(
+                peerId = peerId,
+                existing = cleanup,
+                message = "Conflicting newer terminal callback token ($eventToken vs ${cleanup.attemptToken}) during cleanup; endpoint marked AMBIGUOUS_BLOCKED until closure.",
+            )
+            return true
+        }
         val tokenMatches = attemptTokenMatchesForAuth(cleanup.attemptToken, eventToken)
         if (!tokenMatches) {
             return false
         }
-        cleaningUpEndpoints.remove(peerId)
-        cleanupIdsByPeer.remove(peerId)
-        _state.update { current ->
-            appendLog(
-                current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                "Endpoint cleanup confirmed by $callbackLabel.",
+        if (cleanup.rpcSucceeded) {
+            // Both signals satisfied: RPC already succeeded and matching terminal callback arrived.
+            cleaningUpEndpoints.remove(peerId)
+            cleanupIdsByPeer.remove(peerId)
+            _state.update { current ->
+                appendLog(
+                    current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                    "Endpoint cleanup confirmed: both RPC success and $callbackLabel received.",
+                )
+            }
+        } else {
+            // Remember terminal callback; keep quarantine active until cleanup RPC succeeds.
+            cleaningUpEndpoints[peerId] = cleanup.copy(
+                terminalConfirmed = true,
+                state = CleanupState.AWAITING_RPC_COMPLETION,
             )
+            _state.update { current ->
+                appendLog(
+                    current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                    "Terminal callback ($callbackLabel) observed; awaiting cleanup RPC completion before releasing quarantine.",
+                )
+            }
         }
         return true
     }

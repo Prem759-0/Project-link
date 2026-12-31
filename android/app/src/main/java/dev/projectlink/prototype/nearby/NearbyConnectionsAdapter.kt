@@ -157,7 +157,8 @@ internal class EndpointLifecycleRegistry {
     data class LifecycleRecord(
         val token: Long,
         val phase: EndpointLifecyclePhase,
-        val cancellationActive: Boolean = false,
+        val cancellationInFlight: Boolean = false,
+        val terminalObserved: Boolean = false,
     )
 
     sealed interface InitiationDecision {
@@ -167,16 +168,26 @@ internal class EndpointLifecycleRegistry {
         data class Ambiguous(val token: Long, val reason: String) : InitiationDecision
     }
 
+    sealed interface CancellationStart {
+        data class Armed(val token: Long?) : CancellationStart
+        data object AlreadyRetired : CancellationStart
+        data class TokenMismatch(val currentToken: Long) : CancellationStart
+        data class Ambiguous(val token: Long?) : CancellationStart
+    }
+
+    sealed interface CancelCompletionOutcome {
+        data object AlreadyCleared : CancelCompletionOutcome
+        data object ClearedWithoutInitiation : CancelCompletionOutcome
+        data class AwaitingTerminalCallback(val token: Long) : CancelCompletionOutcome
+        data class Retired(val token: Long?) : CancelCompletionOutcome
+        data class TokenMismatch(val currentToken: Long) : CancelCompletionOutcome
+        data class Ambiguous(val token: Long) : CancelCompletionOutcome
+    }
+
     sealed interface ConnectedDecision {
         data class Matched(val token: Long) : ConnectedDecision
         data class CancelledOrAmbiguous(val token: Long) : ConnectedDecision
         data object Untracked : ConnectedDecision
-    }
-
-    sealed interface PreInitCancelOutcome {
-        data object ClearedWithoutInitiation : PreInitCancelOutcome
-        data class InitiationObserved(val token: Long) : PreInitCancelOutcome
-        data class Ambiguous(val token: Long) : PreInitCancelOutcome
     }
 
     private val lock = Any()
@@ -194,68 +205,93 @@ internal class EndpointLifecycleRegistry {
                 )
                 InitiationDecision.Accepted(token)
             }
-            existing.phase == EndpointLifecyclePhase.INITIATED && !existing.cancellationActive -> {
+            existing.phase == EndpointLifecyclePhase.INITIATED &&
+                !existing.cancellationInFlight &&
+                !existing.terminalObserved -> {
                 InitiationDecision.Duplicate(existing.token)
             }
-            existing.phase == EndpointLifecyclePhase.CANCELLING -> {
+            existing.phase == EndpointLifecyclePhase.CANCELLING && !existing.terminalObserved -> {
                 val token = if (existing.token > 0L) existing.token else nextToken++
                 records[endpointId] = existing.copy(
                     token = token,
                     phase = EndpointLifecyclePhase.CANCELLING,
-                    cancellationActive = true,
                 )
                 InitiationDecision.ObservedDuringCancellation(token)
             }
             else -> {
                 records[endpointId] = existing.copy(
                     phase = EndpointLifecyclePhase.AMBIGUOUS_BLOCKED,
-                    cancellationActive = true,
                 )
                 InitiationDecision.Ambiguous(
                     token = existing.token,
-                    reason = "Conflicting initiation while endpoint lifecycle is ${existing.phase}.",
+                    reason = "Conflicting initiation while endpoint lifecycle is ${existing.phase} (terminalObserved=${existing.terminalObserved}).",
                 )
             }
         }
     }
 
-    fun beginCancellation(endpointId: String): Long? = synchronized(lock) {
+    fun beginCancellation(endpointId: String, expectedToken: Long? = null): CancellationStart = synchronized(lock) {
         val existing = records[endpointId]
         if (existing == null) {
+            // Do not let a late cancellation targeting a known retired lifecycle recreate a record.
+            if (expectedToken != null) {
+                return CancellationStart.AlreadyRetired
+            }
             records[endpointId] = LifecycleRecord(
                 token = 0L,
                 phase = EndpointLifecyclePhase.CANCELLING,
-                cancellationActive = true,
+                cancellationInFlight = true,
+                terminalObserved = false,
             )
-            return null
+            return CancellationStart.Armed(token = null)
         }
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
-            return existing.token.takeIf { it > 0L }
+            return CancellationStart.Ambiguous(existing.token.takeIf { it > 0L })
+        }
+        if (expectedToken != null && existing.token > 0L && existing.token != expectedToken) {
+            return CancellationStart.TokenMismatch(existing.token)
         }
         records[endpointId] = existing.copy(
             phase = EndpointLifecyclePhase.CANCELLING,
-            cancellationActive = true,
+            cancellationInFlight = true,
         )
-        return existing.token.takeIf { it > 0L }
+        return CancellationStart.Armed(existing.token.takeIf { it > 0L })
     }
 
-    fun completePreInitiationCancelIfUnobserved(endpointId: String): PreInitCancelOutcome = synchronized(lock) {
-        val existing = records[endpointId] ?: return PreInitCancelOutcome.ClearedWithoutInitiation
+    fun completeCancellation(
+        endpointId: String,
+        expectedToken: Long? = null,
+    ): CancelCompletionOutcome = synchronized(lock) {
+        val existing = records[endpointId] ?: return CancelCompletionOutcome.AlreadyCleared
+        if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
+            return CancelCompletionOutcome.Ambiguous(existing.token)
+        }
+        if (expectedToken != null && existing.token > 0L && existing.token != expectedToken) {
+            return CancelCompletionOutcome.TokenMismatch(existing.token)
+        }
+        val updated = existing.copy(cancellationInFlight = false)
         return when {
-            existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED ->
-                PreInitCancelOutcome.Ambiguous(existing.token)
-            existing.token == 0L && existing.phase == EndpointLifecyclePhase.CANCELLING -> {
+            updated.terminalObserved -> {
                 records.remove(endpointId)
-                PreInitCancelOutcome.ClearedWithoutInitiation
+                CancelCompletionOutcome.Retired(updated.token.takeIf { it > 0L })
             }
-            else -> PreInitCancelOutcome.InitiationObserved(existing.token)
+            updated.token == 0L && updated.phase == EndpointLifecyclePhase.CANCELLING -> {
+                records.remove(endpointId)
+                CancelCompletionOutcome.ClearedWithoutInitiation
+            }
+            else -> {
+                records[endpointId] = updated
+                CancelCompletionOutcome.AwaitingTerminalCallback(updated.token)
+            }
         }
     }
 
     fun onConnected(endpointId: String): ConnectedDecision = synchronized(lock) {
         val existing = records[endpointId] ?: return ConnectedDecision.Untracked
         return when {
-            existing.phase == EndpointLifecyclePhase.INITIATED && !existing.cancellationActive -> {
+            existing.phase == EndpointLifecyclePhase.INITIATED &&
+                !existing.cancellationInFlight &&
+                !existing.terminalObserved -> {
                 records[endpointId] = existing.copy(phase = EndpointLifecyclePhase.CONNECTED)
                 ConnectedDecision.Matched(existing.token)
             }
@@ -269,12 +305,21 @@ internal class EndpointLifecycleRegistry {
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
             return existing.token.takeIf { it > 0L }
         }
+        if (existing.cancellationInFlight) {
+            // Preserve lifecycle identity until the pending cancellation RPC finishes too.
+            records[endpointId] = existing.copy(terminalObserved = true)
+            return existing.token.takeIf { it > 0L }
+        }
         records.remove(endpointId)
         return existing.token.takeIf { it > 0L }
     }
 
     fun observedToken(endpointId: String): Long? = synchronized(lock) {
         records[endpointId]?.token?.takeIf { it > 0L }
+    }
+
+    fun hasRecord(endpointId: String): Boolean = synchronized(lock) {
+        records.containsKey(endpointId)
     }
 
     fun isAmbiguous(endpointId: String): Boolean = synchronized(lock) {
@@ -626,13 +671,22 @@ class NearbyConnectionsAdapter(
 
     override suspend fun rejectConnection(peerId: String): Result<Unit> {
         if (released.get()) return releasedFailure()
-        lifecycleRegistry.beginCancellation(peerId)
-        return runTransportCatching {
+        val expectedToken = when (val start = lifecycleRegistry.beginCancellation(peerId)) {
+            is EndpointLifecycleRegistry.CancellationStart.Armed -> start.token
+            is EndpointLifecycleRegistry.CancellationStart.Ambiguous -> start.token
+            is EndpointLifecycleRegistry.CancellationStart.TokenMismatch -> start.currentToken
+            EndpointLifecycleRegistry.CancellationStart.AlreadyRetired -> null
+        }
+        val result = runTransportCatching {
             connectionsClient
                 .rejectConnection(peerId)
                 .awaitResult()
             Unit
         }
+        if (result.isSuccess) {
+            lifecycleRegistry.completeCancellation(peerId, expectedToken = expectedToken)
+        }
+        return result
     }
 
     override suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long> {
@@ -653,7 +707,12 @@ class NearbyConnectionsAdapter(
 
     override suspend fun disconnectFromPeer(peerId: String) {
         if (released.get()) return
-        val observedBefore = lifecycleRegistry.beginCancellation(peerId)
+        val expectedToken = when (val start = lifecycleRegistry.beginCancellation(peerId)) {
+            is EndpointLifecycleRegistry.CancellationStart.Armed -> start.token
+            is EndpointLifecycleRegistry.CancellationStart.Ambiguous -> start.token
+            is EndpointLifecycleRegistry.CancellationStart.TokenMismatch -> start.currentToken
+            EndpointLifecycleRegistry.CancellationStart.AlreadyRetired -> null
+        }
         var succeeded = false
         try {
             connectionsClient.disconnectFromEndpoint(peerId)
@@ -661,8 +720,8 @@ class NearbyConnectionsAdapter(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } finally {
-            if (succeeded && observedBefore == null) {
-                lifecycleRegistry.completePreInitiationCancelIfUnobserved(peerId)
+            if (succeeded) {
+                lifecycleRegistry.completeCancellation(peerId, expectedToken = expectedToken)
             }
             knownEndpointNames.remove(peerId)
         }
