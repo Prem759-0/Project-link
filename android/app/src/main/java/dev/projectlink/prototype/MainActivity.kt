@@ -17,8 +17,15 @@ import dev.projectlink.prototype.ui.theme.ProjectLinkPrototypeTheme
  * Temporary Phase 1 process-scoped holder ensuring a single [NearbyConnectionsAdapter] and
  * [SessionController] survive Activity / ViewModel recreation.
  *
- * Holds only `applicationContext` (never an Activity). Will be replaced by `LinkSessionService`
- * in Phase 2 after independent architectural review.
+ * Holds only `applicationContext` (never an Activity).
+ *
+ * Known Phase 1 limitation (to be resolved in Phase 2 `LinkSessionService`):
+ * - Checks `!existing.isClosedOrClosing` to avoid handing out a controller whose shutdown has been
+ *   requested, though it still creates a new controller on demand without an ongoing notification
+ *   or formal foreground-service lifecycle.
+ * - When `LinkSessionService` becomes the sole owner, remove this object completely: the service
+ *   will own creation, ongoing notification, explicit Disconnect, safe `onTaskRemoved()`,
+ *   `START_NOT_STICKY` (no auto-reconnect), and calling `SessionController.close()` in `onDestroy()`.
  */
 internal object PrototypeSessionOwner {
     @Volatile
@@ -26,12 +33,12 @@ internal object PrototypeSessionOwner {
 
     fun getOrCreate(context: Context): SessionController {
         val existing = controller
-        if (existing != null && !existing.state.value.isClosed) {
+        if (existing != null && !existing.isClosedOrClosing) {
             return existing
         }
         return synchronized(this) {
             val rechecked = controller
-            if (rechecked != null && !rechecked.state.value.isClosed) {
+            if (rechecked != null && !rechecked.isClosedOrClosing) {
                 rechecked
             } else {
                 val adapter = NearbyConnectionsAdapter(context.applicationContext)

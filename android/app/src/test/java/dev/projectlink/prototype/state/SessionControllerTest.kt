@@ -9,6 +9,8 @@ import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransferStatus
 import dev.projectlink.prototype.transport.TransportAvailability
 import dev.projectlink.prototype.transport.TransportEvent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +30,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SessionControllerTest {
@@ -266,6 +271,346 @@ class SessionControllerTest {
         assertEquals(30L, controller.state.value.lastPongRoundTripMs)
     }
 
+    // Task 3.3I.2 Test 2: A cancelled timeout cannot write timeout state.
+    @Test
+    fun cancelledTimeout_cannotWriteTimeoutState() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-ct", "LINK-Temp-CT", "1122", isIncoming = true)
+            )
+        )
+        runCurrent()
+        advanceTimeBy(5_000L)
+        runCurrent()
+
+        // Accepting refreshes the timeout (cancelling the first timeout job).
+        controller.acceptPendingAuthentication()
+        runCurrent()
+        advanceTimeBy(5_001L)
+        runCurrent()
+        // Past the FIRST timeout's 10s mark, but before the refreshed timeout expires.
+        assertEquals("ep-ct", controller.state.value.pendingAuthentication?.peerId)
+        assertNull(controller.state.value.errorMessage)
+        assertTrue(transport.rejectedPeers.isEmpty())
+
+        // Establishing cancels the refreshed timeout completely.
+        transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-ct", "LINK-Temp-CT")))
+        runCurrent()
+        advanceTimeBy(20_000L)
+        runCurrent()
+        assertEquals("ep-ct", controller.state.value.connectedPeer?.peerId)
+        assertNull(controller.state.value.errorMessage)
+        assertTrue(transport.rejectedPeers.isEmpty())
+    }
+
+    // Task 3.3I.2 Test 3: A connection event arriving during a suspended timeout rejection
+    // cannot be overwritten by the old timeout.
+    @Test
+    fun connectionEventDuringTimeoutRejection_isNotOverwrittenByOldTimeout() = runTest(dispatcher) {
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-same", "LINK-Temp-OLD", "1111", isIncoming = true)
+            )
+        )
+        runCurrent()
+
+        // Trigger timeout; old rejectConnection suspends on rejectGate.
+        advanceTimeBy(10_001L)
+        runCurrent()
+        assertEquals(listOf("ep-same"), transport.rejectedPeers)
+        assertNull(controller.state.value.pendingAuthentication)
+        assertTrue(controller.state.value.errorMessage?.contains("timed out", ignoreCase = true) == true)
+
+        // New connection arrives (even reusing the SAME peerId!) while old rejectConnection is still suspended.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-same", "LINK-Temp-NEW", "2222", isIncoming = true)
+            )
+        )
+        runCurrent()
+        assertEquals("2222", controller.state.value.pendingAuthentication?.authToken)
+        assertNull(controller.state.value.errorMessage)
+
+        // Release the old rejectConnection -> must NOT overwrite or clear the new attempt.
+        rejectGate.complete(Result.success(Unit))
+        runCurrent()
+        assertEquals("2222", controller.state.value.pendingAuthentication?.authToken)
+        assertNull(controller.state.value.errorMessage)
+    }
+
+    // Task 3.3I.2 Test 4 & 7: Late connection-request failure (same peerId!) cannot cancel a newer timeout.
+    @Test
+    fun lateRequestConnectionFailure_samePeerId_cannotCancelNewerTimeout() = runTest(dispatcher) {
+        val requestGate1 = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(requestGateProvider = { requestGate1 })
+        val controller = createController(transport)
+        runCurrent()
+
+        val peer = DiscoveredPeer("ep-reuse", "LINK-Temp-REUSE")
+        controller.connectToPeer(peer)
+        runCurrent()
+        assertEquals("ep-reuse", controller.state.value.requestingPeerId)
+
+        // ConnectionInitiated arrives for the SAME peerId and allocates a NEW authentication attempt generation.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-reuse", "LINK-Temp-REUSE", "3344", isIncoming = false)
+            )
+        )
+        runCurrent()
+        assertEquals("3344", controller.state.value.pendingAuthentication?.authToken)
+
+        // Now the stale outgoing requestConnection fails -> must NOT clear pending auth or cancel its timeout!
+        requestGate1.complete(Result.failure(IllegalStateException("late request failure")))
+        runCurrent()
+        assertEquals("3344", controller.state.value.pendingAuthentication?.authToken)
+        assertNull(controller.state.value.errorMessage)
+
+        // Authentication timeout MUST still fire on schedule.
+        advanceTimeBy(10_001L)
+        runCurrent()
+        assertNull(controller.state.value.pendingAuthentication)
+        assertEquals(listOf("ep-reuse"), transport.rejectedPeers)
+    }
+
+    // Task 3.3I.2 Test 5 & 7: Late authentication-accept failure (same peerId!) cannot clear a newer attempt.
+    @Test
+    fun lateAcceptFailure_samePeerId_cannotClearNewerAuthenticationAttempt() = runTest(dispatcher) {
+        val acceptGate1 = CompletableDeferred<Result<Unit>>()
+        val acceptGates = ArrayDeque(listOf(acceptGate1))
+        val transport = TrackingFakeTransport(acceptGateProvider = { acceptGates.removeFirstOrNull() })
+        val controller = createController(transport)
+        runCurrent()
+
+        // Attempt 1 on ep-reuse.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-reuse", "LINK-Temp-A1", "1001", isIncoming = true)
+            )
+        )
+        runCurrent()
+        controller.acceptPendingAuthentication()
+        runCurrent()
+        assertTrue(controller.state.value.localAcceptedAuth)
+
+        // Attempt 1 times out while acceptConnection is still suspended.
+        advanceTimeBy(10_001L)
+        runCurrent()
+        assertNull(controller.state.value.pendingAuthentication)
+
+        // Attempt 2 starts on the EXACT SAME peerId with new auth digits.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-reuse", "LINK-Temp-A2", "2002", isIncoming = true)
+            )
+        )
+        runCurrent()
+        assertEquals("2002", controller.state.value.pendingAuthentication?.authToken)
+        assertNull(controller.state.value.errorMessage)
+
+        // Late failure from Attempt 1's acceptConnection arrives -> must be ignored completely!
+        acceptGate1.complete(Result.failure(IllegalStateException("stale accept boom")))
+        runCurrent()
+        assertEquals("2002", controller.state.value.pendingAuthentication?.authToken)
+        assertFalse(controller.state.value.localAcceptedAuth)
+        assertNull(controller.state.value.errorMessage)
+    }
+
+    // Task 3.3I.2 Test 6 & 7: Late rejection result (same peerId!) cannot clear a newer attempt.
+    @Test
+    fun lateRejectResult_samePeerId_cannotClearNewerAttempt() = runTest(dispatcher) {
+        val rejectGate1 = CompletableDeferred<Result<Unit>>()
+        val rejectGates = ArrayDeque(listOf(rejectGate1))
+        val transport = TrackingFakeTransport(rejectGateProvider = { rejectGates.removeFirstOrNull() })
+        val controller = createController(transport)
+        runCurrent()
+
+        // Attempt 1 initiated and rejected locally; rejectConnection suspends.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-reuse", "LINK-Temp-R1", "3003", isIncoming = true)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+        assertNull(controller.state.value.pendingAuthentication)
+        assertEquals(listOf("ep-reuse"), transport.rejectedPeers)
+
+        // Attempt 2 initiated on the EXACT SAME peerId while Attempt 1's rejectConnection is still suspended.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-reuse", "LINK-Temp-R2", "4004", isIncoming = true)
+            )
+        )
+        runCurrent()
+        assertEquals("4004", controller.state.value.pendingAuthentication?.authToken)
+
+        // Attempt 1's rejectConnection finishes with failure -> must NOT touch Attempt 2 or show error.
+        rejectGate1.complete(Result.failure(IllegalStateException("late reject error")))
+        runCurrent()
+        assertEquals("4004", controller.state.value.pendingAuthentication?.authToken)
+        assertNull(controller.state.value.errorMessage)
+    }
+
+    // Task 3.3I.2 Test 8: Stopping discovery cancels only outgoing request timeouts, never auth timeouts.
+    @Test
+    fun stopDiscovery_doesNotCancelAuthenticationTimeout_butCancelsOutgoingRequestTimeout() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        // Case A: Outgoing discovery request timeout IS cancelled when discovery stops.
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-out", "LINK-Temp-OUT"))
+        runCurrent()
+        assertEquals("ep-out", controller.state.value.requestingPeerId)
+
+        controller.stopDiscovery()
+        runCurrent()
+        assertNull(controller.state.value.requestingPeerId)
+        advanceTimeBy(15_000L)
+        runCurrent()
+        assertTrue(transport.disconnectedPeers.isEmpty())
+        assertNull(controller.state.value.errorMessage)
+
+        // Case B: Authentication timeout is NOT cancelled when stopDiscovery() is called.
+        controller.startDiscovery()
+        runCurrent()
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-auth", "LINK-Temp-AUTH", "5050", isIncoming = true)
+            )
+        )
+        runCurrent()
+        controller.stopDiscovery()
+        runCurrent()
+        assertEquals("ep-auth", controller.state.value.pendingAuthentication?.peerId)
+
+        advanceTimeBy(10_001L)
+        runCurrent()
+        assertNull(controller.state.value.pendingAuthentication)
+        assertEquals(listOf("ep-auth"), transport.rejectedPeers)
+        assertTrue(controller.state.value.errorMessage?.contains("timed out", ignoreCase = true) == true)
+    }
+
+    // Task 3.3I.2 Test 9: Concurrent multi-threaded commands serialize cleanly through the single owner queue.
+    @Test
+    fun concurrentCommandsFromMultipleThreads_serializeCleanly() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        connectPeer(transport, controller, peerId = "ep-mt", displayName = "LINK-Temp-MT", token = "6060")
+
+        val threads = 4
+        val pingsPerThread = 10
+        val startLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(threads)
+        val executor = Executors.newFixedThreadPool(threads)
+        try {
+            repeat(threads) {
+                executor.execute {
+                    try {
+                        startLatch.await()
+                        repeat(pingsPerThread) {
+                            controller.sendPing()
+                            controller.reportNonSessionError("Concurrent check")
+                            controller.clearError()
+                        }
+                    } finally {
+                        doneLatch.countDown()
+                    }
+                }
+            }
+            startLatch.countDown()
+            assertTrue(doneLatch.await(5, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+
+        runCurrent()
+
+        val expectedCount = threads * pingsPerThread
+        assertEquals(expectedCount, transport.sentPayloads.size)
+        val sequences = transport.sentPayloads.map {
+            (PingPongProtocol.decode(it).getOrThrow() as PrototypeMessage.Ping).sequence
+        }.toSet()
+        assertEquals(expectedCount, sequences.size)
+        assertEquals((1L..expectedCount.toLong()).toSet(), sequences)
+        assertEquals(1, transport.totalCollectorSubscriptions)
+        assertEquals(1, transport.activeCollectorCount)
+
+        controller.close()
+        runCurrent()
+        assertEquals(1, transport.releaseCalls)
+        assertEquals(0, transport.activeCollectorCount)
+    }
+
+    // Task 3.3I.2 Test 10: Closing during an in-flight operation cancels it and blocks later mutations/actions.
+    @Test
+    fun closeDuringInFlightOperation_preventsStateMutationAndLaterTransportActions() = runTest(dispatcher) {
+        val startGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(startAdvertisingGateProvider = { startGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startAdvertising()
+        runCurrent()
+        assertEquals(1, transport.startAdvertisingCalls)
+
+        // Close while startAdvertising is suspended.
+        controller.close()
+        assertTrue(controller.isClosedOrClosing)
+        // Queue additional commands immediately after close() request -> must never execute.
+        controller.startDiscovery()
+        controller.connectToPeer(DiscoveredPeer("ep-after", "LINK-Temp-AFT"))
+        runCurrent()
+
+        assertTrue(controller.state.value.isClosed)
+        assertEquals(1, transport.releaseCalls)
+        assertEquals(0, transport.startDiscoveryCalls)
+        assertEquals(0, transport.requestConnectionCalls)
+
+        // Late completion of the in-flight operation must NOT flip isAdvertising or mutate state.
+        startGate.complete(Result.success(Unit))
+        runCurrent()
+        assertTrue(controller.state.value.isClosed)
+        assertFalse(controller.state.value.isAdvertising)
+        assertNull(controller.state.value.errorMessage)
+        assertEquals(1, transport.releaseCalls)
+    }
+
+    // Task 3.3I.2 Test 1 (controller side): CancellationException from transport does not write a failure banner.
+    @Test
+    fun transportCancellationException_doesNotWriteMisleadingError() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport(throwCancellationOnAccept = true)
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-c", "LINK-Temp-C", "7070", isIncoming = true)
+            )
+        )
+        runCurrent()
+        controller.acceptPendingAuthentication()
+        runCurrent()
+
+        // CancellationException propagates inside the operation coroutine without turning into an error banner.
+        assertNull(controller.state.value.errorMessage)
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
         transport: TrackingFakeTransport,
         controller: SessionController,
@@ -286,7 +631,13 @@ class SessionControllerTest {
         assertEquals(peerId, controller.state.value.connectedPeer?.peerId)
     }
 
-    private class TrackingFakeTransport : LocalTransport {
+    private class TrackingFakeTransport(
+        private val startAdvertisingGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
+        private val requestGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
+        private val acceptGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
+        private val rejectGateProvider: (() -> CompletableDeferred<Result<Unit>>?)? = null,
+        private val throwCancellationOnAccept: Boolean = false,
+    ) : LocalTransport {
         override val transportLabel: String = "Tracking Fake Transport"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 32)
         var totalCollectorSubscriptions = 0
@@ -314,7 +665,8 @@ class SessionControllerTest {
         override fun checkAvailability(): TransportAvailability = TransportAvailability.Available
         override suspend fun startAdvertising(localDisplayName: String, serviceId: String): Result<Unit> {
             startAdvertisingCalls++
-            return Result.success(Unit)
+            val gate = startAdvertisingGateProvider?.invoke()
+            return gate?.await() ?: Result.success(Unit)
         }
         override suspend fun stopAdvertising() = Unit
         override suspend fun startDiscovery(serviceId: String): Result<Unit> {
@@ -324,15 +676,19 @@ class SessionControllerTest {
         override suspend fun stopDiscovery() = Unit
         override suspend fun requestConnection(localDisplayName: String, peerId: String): Result<Unit> {
             requestConnectionCalls++
-            return Result.success(Unit)
+            val gate = requestGateProvider?.invoke()
+            return gate?.await() ?: Result.success(Unit)
         }
         override suspend fun acceptConnection(peerId: String): Result<Unit> {
+            if (throwCancellationOnAccept) throw CancellationException("transport cancelled")
             acceptedPeers.add(peerId)
-            return Result.success(Unit)
+            val gate = acceptGateProvider?.invoke()
+            return gate?.await() ?: Result.success(Unit)
         }
         override suspend fun rejectConnection(peerId: String): Result<Unit> {
             rejectedPeers.add(peerId)
-            return Result.success(Unit)
+            val gate = rejectGateProvider?.invoke()
+            return gate?.await() ?: Result.success(Unit)
         }
         override suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long> {
             sentPayloads.add(bytes)

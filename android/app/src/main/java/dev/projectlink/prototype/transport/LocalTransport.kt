@@ -1,6 +1,35 @@
 package dev.projectlink.prototype.transport
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+
+/**
+ * Runs a suspending transport call, wrapping ordinary [Exception]s into [Result.failure] while
+ * always rethrowing [CancellationException] so structured concurrency is preserved.
+ */
+internal suspend fun <T> runTransportCatching(block: suspend () -> T): Result<T> {
+    return try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (ex: Exception) {
+        Result.failure(ex)
+    }
+}
+
+/**
+ * Runs a best-effort transport cleanup/stop call, ignoring ordinary [Exception]s while always
+ * rethrowing [CancellationException].
+ */
+internal suspend fun runTransportUnit(block: suspend () -> Unit) {
+    try {
+        block()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Exception) {
+        // Best-effort cleanup errors must not crash lifecycle teardown.
+    }
+}
 
 /**
  * Discovered peer metadata shown before connection.

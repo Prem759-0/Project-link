@@ -778,6 +778,7 @@ class PrototypeViewModelTest {
 
         transport.throwOnAvailability = false
         vm.refreshAvailability()
+        runCurrent()
         assertTrue(vm.uiState.value.availability is TransportAvailability.Available)
 
         vm.startAdvertising()
@@ -844,6 +845,7 @@ class PrototypeViewModelTest {
 
         // Future service owner closing the controller releases the transport safely (even if it throws).
         controller.close()
+        runCurrent()
         assertTrue(controller.state.value.isClosed)
         assertEquals(1, transport.releaseCalls)
     }
@@ -920,6 +922,7 @@ class PrototypeViewModelTest {
 
         secondStore.clear()
         controller.close()
+        runCurrent()
     }
 
     @Test

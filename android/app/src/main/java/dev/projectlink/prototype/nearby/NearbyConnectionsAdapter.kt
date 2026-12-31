@@ -26,22 +26,64 @@ import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransferStatus
 import dev.projectlink.prototype.transport.TransportAvailability
 import dev.projectlink.prototype.transport.TransportEvent
+import dev.projectlink.prototype.transport.runTransportCatching
+import dev.projectlink.prototype.transport.runTransportUnit
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+
+/**
+ * Awaits a callback-driven task outcome while preserving coroutine cancellation.
+ *
+ * Important: Cancelling the coroutine ignores any late callback via [completed] and
+ * `continuation.isActive`, preventing double resumption or stale errors. It does NOT cancel an
+ * underlying Google Play services [Task], because `Task` exposes no cancellation API.
+ */
+internal suspend fun <T> awaitTaskOutcome(
+    register: (
+        onSuccess: (T) -> Unit,
+        onFailure: (Throwable) -> Unit,
+        onCanceled: () -> Unit,
+    ) -> Unit,
+): T = suspendCancellableCoroutine { continuation ->
+    val completed = AtomicBoolean(false)
+    continuation.invokeOnCancellation {
+        completed.set(true)
+    }
+    register(
+        { value ->
+            if (completed.compareAndSet(false, true) && continuation.isActive) {
+                continuation.resume(value)
+            }
+        },
+        { exception ->
+            if (completed.compareAndSet(false, true) && continuation.isActive) {
+                continuation.resumeWith(Result.failure(exception))
+            }
+        },
+        {
+            if (completed.compareAndSet(false, true) && continuation.isActive) {
+                continuation.cancel()
+            }
+        },
+    )
+}
 
 /**
  * Google Play Services Nearby Connections adapter using [Strategy.P2P_POINT_TO_POINT].
  *
- * Security boundaries:
+ * Security & lifecycle boundaries:
  * - Never auto-accepts an incoming or outgoing connection.
  * - Surfaces [ConnectionInfo.authenticationDigits] for explicit human confirmation on both phones.
  * - Enforces Nearby's 32 KB BYTES ceiling and forwards only BYTES payloads to protocol validation.
  * - Never persists trusted-device state.
+ * - Never swallows `CancellationException` in suspend transport operations.
+ * - Rejects new transport calls and drops late callbacks after [release].
  */
 class NearbyConnectionsAdapter(
     context: Context,
@@ -51,6 +93,8 @@ class NearbyConnectionsAdapter(
     private val connectionsClient: ConnectionsClient by lazy {
         Nearby.getConnectionsClient(appContext)
     }
+
+    private val released = AtomicBoolean(false)
 
     private val _events = MutableSharedFlow<TransportEvent>(
         replay = 0,
@@ -66,6 +110,7 @@ class NearbyConnectionsAdapter(
 
     private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
+            if (released.get()) return
             knownEndpointNames[endpointId] = info.endpointName
             _events.tryEmit(
                 TransportEvent.PeerFound(
@@ -78,6 +123,7 @@ class NearbyConnectionsAdapter(
         }
 
         override fun onEndpointLost(endpointId: String) {
+            if (released.get()) return
             knownEndpointNames.remove(endpointId)
             _events.tryEmit(TransportEvent.PeerLost(endpointId))
         }
@@ -85,6 +131,7 @@ class NearbyConnectionsAdapter(
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
+            if (released.get()) return
             if (payload.type != Payload.Type.BYTES) {
                 _events.tryEmit(
                     TransportEvent.ErrorOccurred(
@@ -121,6 +168,7 @@ class NearbyConnectionsAdapter(
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
+            if (released.get()) return
             val mappedStatus = when (update.status) {
                 PayloadTransferUpdate.Status.IN_PROGRESS -> TransferStatus.IN_PROGRESS
                 PayloadTransferUpdate.Status.SUCCESS -> TransferStatus.SUCCESS
@@ -142,6 +190,7 @@ class NearbyConnectionsAdapter(
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
+            if (released.get()) return
             knownEndpointNames[endpointId] = connectionInfo.endpointName
             // Never auto-accept. Emit authenticationDigits so both users must compare and decide.
             _events.tryEmit(
@@ -157,6 +206,7 @@ class NearbyConnectionsAdapter(
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+            if (released.get()) return
             val peerName = knownEndpointNames[endpointId] ?: "Unknown"
             val code = result.status.statusCode
             when (code) {
@@ -193,6 +243,7 @@ class NearbyConnectionsAdapter(
         }
 
         override fun onDisconnected(endpointId: String) {
+            if (released.get()) return
             knownEndpointNames.remove(endpointId)
             _events.tryEmit(
                 TransportEvent.Disconnected(
@@ -230,11 +281,12 @@ class NearbyConnectionsAdapter(
         localDisplayName: String,
         serviceId: String,
     ): Result<Unit> {
+        if (released.get()) return releasedFailure()
         val options = AdvertisingOptions.Builder()
             .setStrategy(strategy)
             .build()
 
-        return runCatching {
+        return runTransportCatching {
             connectionsClient
                 .startAdvertising(
                     localDisplayName,
@@ -248,15 +300,17 @@ class NearbyConnectionsAdapter(
     }
 
     override suspend fun stopAdvertising() {
-        runCatching { connectionsClient.stopAdvertising() }
+        if (released.get()) return
+        runTransportUnit { connectionsClient.stopAdvertising() }
     }
 
     override suspend fun startDiscovery(serviceId: String): Result<Unit> {
+        if (released.get()) return releasedFailure()
         val options = DiscoveryOptions.Builder()
             .setStrategy(strategy)
             .build()
 
-        return runCatching {
+        return runTransportCatching {
             connectionsClient
                 .startDiscovery(
                     serviceId,
@@ -269,14 +323,16 @@ class NearbyConnectionsAdapter(
     }
 
     override suspend fun stopDiscovery() {
-        runCatching { connectionsClient.stopDiscovery() }
+        if (released.get()) return
+        runTransportUnit { connectionsClient.stopDiscovery() }
     }
 
     override suspend fun requestConnection(
         localDisplayName: String,
         peerId: String,
     ): Result<Unit> {
-        return runCatching {
+        if (released.get()) return releasedFailure()
+        return runTransportCatching {
             connectionsClient
                 .requestConnection(
                     localDisplayName,
@@ -289,7 +345,8 @@ class NearbyConnectionsAdapter(
     }
 
     override suspend fun acceptConnection(peerId: String): Result<Unit> {
-        return runCatching {
+        if (released.get()) return releasedFailure()
+        return runTransportCatching {
             connectionsClient
                 .acceptConnection(peerId, payloadCallback)
                 .awaitResult()
@@ -298,7 +355,8 @@ class NearbyConnectionsAdapter(
     }
 
     override suspend fun rejectConnection(peerId: String): Result<Unit> {
-        return runCatching {
+        if (released.get()) return releasedFailure()
+        return runTransportCatching {
             connectionsClient
                 .rejectConnection(peerId)
                 .awaitResult()
@@ -307,6 +365,7 @@ class NearbyConnectionsAdapter(
     }
 
     override suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long> {
+        if (released.get()) return releasedFailure()
         if (bytes.size > ConnectionsClient.MAX_BYTES_DATA_SIZE) {
             return Result.failure(
                 IllegalArgumentException(
@@ -315,37 +374,32 @@ class NearbyConnectionsAdapter(
             )
         }
         val payload = Payload.fromBytes(bytes)
-        return runCatching {
+        return runTransportCatching {
             connectionsClient.sendPayload(peerId, payload).awaitResult()
             payload.id
         }
     }
 
     override suspend fun disconnectFromPeer(peerId: String) {
-        runCatching { connectionsClient.disconnectFromEndpoint(peerId) }
+        if (released.get()) return
+        runTransportUnit { connectionsClient.disconnectFromEndpoint(peerId) }
         knownEndpointNames.remove(peerId)
     }
 
     override fun release() {
+        if (!released.compareAndSet(false, true)) return
         runCatching { connectionsClient.stopAdvertising() }
         runCatching { connectionsClient.stopDiscovery() }
         runCatching { connectionsClient.stopAllEndpoints() }
         knownEndpointNames.clear()
     }
 
-    private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { continuation ->
-        addOnSuccessListener { value ->
-            if (continuation.isActive) {
-                continuation.resume(value)
-            }
-        }
-        addOnFailureListener { exception ->
-            if (continuation.isActive) {
-                continuation.resumeWith(Result.failure(exception))
-            }
-        }
-        addOnCanceledListener {
-            continuation.cancel()
-        }
+    private fun <T> releasedFailure(): Result<T> =
+        Result.failure(IllegalStateException("Transport has been released."))
+
+    private suspend fun <T> Task<T>.awaitResult(): T = awaitTaskOutcome { onSuccess, onFailure, onCanceled ->
+        addOnSuccessListener { value -> onSuccess(value) }
+        addOnFailureListener { exception -> onFailure(exception) }
+        addOnCanceledListener { onCanceled() }
     }
 }
