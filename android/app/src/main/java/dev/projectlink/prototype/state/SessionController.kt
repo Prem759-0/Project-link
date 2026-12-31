@@ -128,14 +128,39 @@ class SessionController(
         AMBIGUOUS_BLOCKED,
     }
 
+    private enum class CleanupOpKind {
+        PRE_INIT_DISCONNECT,
+        LATE_INIT_REJECT,
+        LATE_ESTABLISHED_DISCONNECT,
+        DISCONNECT,
+        REJECT,
+    }
+
+    private data class CleanupOpRecord(
+        val opId: Long,
+        val kind: CleanupOpKind,
+        val completedSuccessfully: Boolean = false,
+        val failed: Boolean = false,
+    )
+
     private data class EndpointCleanup(
+        val cleanupId: Long,
         val peerId: String,
         val attemptToken: Long?,
         val reason: CleanupReason,
         val state: CleanupState,
-        val rpcSucceeded: Boolean = false,
+        val operations: Map<Long, CleanupOpRecord> = emptyMap(),
         val terminalConfirmed: Boolean = false,
-    )
+    ) {
+        val hasPendingOperations: Boolean
+            get() = operations.values.any { !it.completedSuccessfully && !it.failed }
+
+        val hasFailedOperations: Boolean
+            get() = operations.values.any { it.failed }
+
+        val allOperationsSucceeded: Boolean
+            get() = operations.isNotEmpty() && operations.values.all { it.completedSuccessfully }
+    }
 
     private data class ConnectionAttempt(
         val id: Long,
@@ -194,6 +219,7 @@ class SessionController(
 
         data class EndpointCleanupRpcFinished(
             val cleanupId: Long,
+            val opId: Long,
             val peerId: String,
             val result: Result<Unit>,
             val observedTokenAfterRpc: Long? = null,
@@ -277,6 +303,7 @@ class SessionController(
     private var failedClosed: Boolean = false
     private var nextAttemptId: Long = 1L
     private var nextCleanupId: Long = 1L
+    private var nextCleanupOpId: Long = 1L
     private var activeAttempt: ConnectionAttempt? = null
     private var activeTimeout: AttemptTimeout? = null
     private var activeSessionId: String? = null
@@ -286,7 +313,6 @@ class SessionController(
     private var activeSessionErrorMessage: String? = null
 
     private val cleaningUpEndpoints = mutableMapOf<String, EndpointCleanup>()
-    private val cleanupIdsByPeer = mutableMapOf<String, Long>()
 
     private var advertisingOpGen: Long = 0L
     private var advertisingIntent: Boolean = false
@@ -696,14 +722,20 @@ class SessionController(
                 hadAttempt?.kind == AttemptKind.AUTHENTICATION -> CleanupReason.PENDING_AUTH_REJECT
                 else -> CleanupReason.PRE_INITIATION_CANCEL
             }
-            val cleanupId = beginEndpointCleanup(peerId, token, cleanupReason)
+            val cleanupOpKind = when {
+                hadEstablished -> CleanupOpKind.DISCONNECT
+                hadAttempt?.kind == AttemptKind.AUTHENTICATION -> CleanupOpKind.REJECT
+                else -> CleanupOpKind.PRE_INIT_DISCONNECT
+            }
+            val (cleanupId, opId) = beginEndpointCleanup(peerId, token, cleanupReason, cleanupOpKind)
             cleaningUpEndpoints[peerId] = EndpointCleanup(
+                cleanupId = cleanupId,
                 peerId = peerId,
                 attemptToken = token,
                 reason = cleanupReason,
                 state = CleanupState.FAILED,
+                operations = mapOf(opId to CleanupOpRecord(opId, cleanupOpKind, failed = true)),
             )
-            cleanupIdsByPeer[peerId] = cleanupId
         }
 
         _state.update { current ->
@@ -971,10 +1003,11 @@ class SessionController(
 
                 cancelTimeoutForAttempt(attempt.id)
                 activeAttempt = null
-                val cleanupId = beginEndpointCleanup(
+                val (cleanupId, opId) = beginEndpointCleanup(
                     peerId = attempt.peerId,
                     attemptToken = attempt.transportAttemptToken,
                     reason = CleanupReason.PENDING_AUTH_REJECT,
+                    opKind = CleanupOpKind.REJECT,
                 )
                 _state.update { current ->
                     activeSessionErrorMessage = null
@@ -999,6 +1032,7 @@ class SessionController(
                         enqueueControlOrFailClosed(
                             Command.EndpointCleanupRpcFinished(
                                 cleanupId = cleanupId,
+                                opId = opId,
                                 peerId = attempt.peerId,
                                 result = result,
                                 observedTokenAfterRpc = transport.observedAttemptToken(attempt.peerId),
@@ -1010,137 +1044,93 @@ class SessionController(
             }
 
             is Command.EndpointCleanupRpcFinished -> {
-                val currentCleanupId = cleanupIdsByPeer[command.peerId]
-                if (currentCleanupId != command.cleanupId) {
+                val existing = cleaningUpEndpoints[command.peerId] ?: return
+                val opRecord = existing.operations[command.opId] ?: return
+                if (opRecord.completedSuccessfully || opRecord.failed) {
+                    // Duplicate completion for an already-settled operation is a harmless no-op.
                     return
                 }
-                val existing = cleaningUpEndpoints[command.peerId] ?: return
                 if (existing.state == CleanupState.AMBIGUOUS_BLOCKED) {
                     return
                 }
-                command.result.fold(
-                    onSuccess = {
-                        when (existing.reason) {
-                            CleanupReason.PRE_INITIATION_CANCEL -> {
-                                val lateObservedToken = command.observedTokenAfterRpc
-                                if (lateObservedToken != null) {
-                                    // Adapter observed onConnectionInitiated before/during cancel RPC:
-                                    // upgrade with a new cleanupId to POST_INITIATION_CANCEL, explicitly
-                                    // reject, and require both reject RPC success and matching terminal callback.
-                                    val upgradedCleanupId = nextCleanupId++
-                                    cleanupIdsByPeer[command.peerId] = upgradedCleanupId
-                                    cleaningUpEndpoints[command.peerId] = EndpointCleanup(
-                                        peerId = command.peerId,
-                                        attemptToken = lateObservedToken,
-                                        reason = CleanupReason.POST_INITIATION_CANCEL,
-                                        state = CleanupState.AWAITING_RPC_AND_CALLBACK,
-                                        rpcSucceeded = false,
-                                        terminalConfirmed = false,
-                                    )
-                                    _state.update { current ->
-                                        appendLog(
-                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Adapter observed initiation during cancel (token=$lateObservedToken); upgraded to POST_INITIATION_CANCEL and rejecting explicitly.",
-                                        )
-                                    }
-                                    launchTransportCall {
-                                        val rejectResult = runTransportCatching {
-                                            transport.rejectConnection(
-                                                command.peerId,
-                                                expectedAttemptToken = lateObservedToken,
-                                            )
-                                        }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
-                                        if (!closeRequested.get()) {
-                                            enqueueControlOrFailClosed(
-                                                Command.EndpointCleanupRpcFinished(
-                                                    cleanupId = upgradedCleanupId,
-                                                    peerId = command.peerId,
-                                                    result = rejectResult,
-                                                    observedTokenAfterRpc = transport.observedAttemptToken(command.peerId),
-                                                ),
-                                                reason = "Control queue saturated during late-initiation rejection.",
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    // Fail-closed: two null token observations do NOT prove platform
-                                    // callback drainage. Retain a cancellation tombstone until close/release
-                                    // (or upgrade to POST_INITIATION_CANCEL if a delayed initiation arrives).
-                                    cleaningUpEndpoints[command.peerId] = existing.copy(
-                                        rpcSucceeded = true,
-                                        state = CleanupState.PRE_INITIATION_DRAIN_UNPROVEN,
-                                    )
-                                    _state.update { current ->
-                                        appendLog(
-                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Pre-initiation cancel RPC succeeded, but callback drainage is unproven (PRE_INITIATION_DRAIN_UNPROVEN); keeping endpoint quarantined until close/release.",
-                                        )
-                                    }
-                                }
-                            }
-                            CleanupReason.ESTABLISHED_DISCONNECT,
-                            CleanupReason.PENDING_AUTH_REJECT,
-                            CleanupReason.POST_INITIATION_CANCEL,
-                            -> {
-                                val observedAfter = command.observedTokenAfterRpc
-                                if (existing.attemptToken != null &&
-                                    observedAfter != null &&
-                                    observedAfter != existing.attemptToken
-                                ) {
-                                    markCleanupAmbiguous(
-                                        peerId = command.peerId,
-                                        existing = existing,
-                                        message = "Conflicting lifecycle token observed after cleanup RPC ($observedAfter vs ${existing.attemptToken}); endpoint blocked until closure.",
-                                    )
-                                    return@fold
-                                }
-                                val updatedToken = existing.attemptToken ?: observedAfter
-                                if (existing.terminalConfirmed) {
-                                    // Both signals satisfied: RPC succeeded AND terminal callback was already observed.
-                                    cleaningUpEndpoints.remove(command.peerId)
-                                    cleanupIdsByPeer.remove(command.peerId)
-                                    _state.update { current ->
-                                        appendLog(
-                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Endpoint cleanup completed: both RPC success and matching terminal callback confirmed.",
-                                        )
-                                    }
-                                } else {
-                                    // Do NOT clear quarantine on RPC return alone; keep awaiting terminal callback.
-                                    cleaningUpEndpoints[command.peerId] = existing.copy(
-                                        attemptToken = updatedToken,
-                                        rpcSucceeded = true,
-                                        state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
-                                    )
-                                    _state.update { current ->
-                                        appendLog(
-                                            current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Cleanup RPC completed (${existing.reason.name.lowercase()}); awaiting terminal lifecycle callback.",
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    onFailure = { error ->
-                        // Retain quarantine on RPC failure even if a terminal callback was already observed.
-                        cleaningUpEndpoints[command.peerId] = existing.copy(
-                            rpcSucceeded = false,
-                            state = CleanupState.FAILED,
+
+                val updatedOp = if (command.result.isSuccess) {
+                    opRecord.copy(completedSuccessfully = true)
+                } else {
+                    opRecord.copy(failed = true)
+                }
+                val updatedOps = existing.operations + (command.opId to updatedOp)
+
+                if (command.result.isFailure) {
+                    val error = command.result.exceptionOrNull()
+                    // Any failed operation in the lineage retains FAILED quarantine until close().
+                    cleaningUpEndpoints[command.peerId] = existing.copy(
+                        operations = updatedOps,
+                        state = CleanupState.FAILED,
+                    )
+                    val message = "Endpoint cleanup failed (${existing.reason.name.lowercase()} / ${opRecord.kind.name.lowercase()}): ${error?.message ?: "unknown"}."
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(
+                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                errorMessage = current.errorMessage ?: message,
+                            ),
+                            message,
+                            isError = true,
                         )
-                        val message = "Endpoint cleanup failed (${existing.reason.name.lowercase()}): ${error.message ?: "unknown"}."
+                    }
+                    return
+                }
+
+                // RPC succeeded for this specific opId.
+                if (existing.reason == CleanupReason.PRE_INITIATION_CANCEL) {
+                    val lateObservedToken = command.observedTokenAfterRpc
+                    if (lateObservedToken != null) {
+                        // Adapter observed initiation before/during cancel RPC: preserve all
+                        // operations in the lineage, assign new cleanupId, add explicit reject op.
+                        upgradeToPostInitiationCancel(
+                            peerId = command.peerId,
+                            existing = existing.copy(operations = updatedOps),
+                            observedToken = lateObservedToken,
+                            logMessage = "Adapter observed initiation during cancel (token=$lateObservedToken); upgraded to POST_INITIATION_CANCEL and rejecting explicitly.",
+                        )
+                    } else {
+                        // Fail-closed: two null token observations do NOT prove platform drainage.
+                        cleaningUpEndpoints[command.peerId] = existing.copy(
+                            operations = updatedOps,
+                            state = if (existing.hasFailedOperations) CleanupState.FAILED else CleanupState.PRE_INITIATION_DRAIN_UNPROVEN,
+                        )
                         _state.update { current ->
-                            activeSessionErrorMessage = null
                             appendLog(
-                                current.copy(
-                                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
-                                    errorMessage = current.errorMessage ?: message,
-                                ),
-                                message,
-                                isError = true,
+                                current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                "Pre-initiation cancel RPC succeeded, but callback drainage is unproven (PRE_INITIATION_DRAIN_UNPROVEN); keeping endpoint quarantined until close/release.",
                             )
                         }
-                    },
+                    }
+                    return
+                }
+
+                val observedAfter = command.observedTokenAfterRpc
+                if (existing.attemptToken != null &&
+                    observedAfter != null &&
+                    observedAfter != existing.attemptToken
+                ) {
+                    markCleanupAmbiguous(
+                        peerId = command.peerId,
+                        existing = existing.copy(operations = updatedOps),
+                        message = "Conflicting lifecycle token observed after cleanup RPC ($observedAfter vs ${existing.attemptToken}); endpoint blocked until closure.",
+                    )
+                    return
+                }
+                val updatedToken = existing.attemptToken ?: observedAfter
+                reconcileCleanupCompletion(
+                    peerId = command.peerId,
+                    updated = existing.copy(
+                        attemptToken = updatedToken,
+                        operations = updatedOps,
+                    ),
+                    completionLog = "Cleanup operation ${opRecord.kind.name.lowercase()} completed (${existing.reason.name.lowercase()}).",
                 )
             }
 
@@ -1279,8 +1269,14 @@ class SessionController(
                     adapterObservedToken != null -> CleanupReason.POST_INITIATION_CANCEL
                     else -> CleanupReason.PRE_INITIATION_CANCEL
                 }
-                val cleanupId = if (peerId != null) {
-                    beginEndpointCleanup(peerId = peerId, attemptToken = token, reason = cleanupReason)
+                val cleanupOpKind = when (cleanupReason) {
+                    CleanupReason.ESTABLISHED_DISCONNECT -> CleanupOpKind.DISCONNECT
+                    CleanupReason.PENDING_AUTH_REJECT -> CleanupOpKind.REJECT
+                    CleanupReason.POST_INITIATION_CANCEL -> CleanupOpKind.DISCONNECT
+                    CleanupReason.PRE_INITIATION_CANCEL -> CleanupOpKind.PRE_INIT_DISCONNECT
+                }
+                val ids = if (peerId != null) {
+                    beginEndpointCleanup(peerId = peerId, attemptToken = token, reason = cleanupReason, opKind = cleanupOpKind)
                 } else {
                     null
                 }
@@ -1312,7 +1308,8 @@ class SessionController(
                         },
                     )
                 }
-                if (peerId != null && cleanupId != null) {
+                if (peerId != null && ids != null) {
+                    val (cleanupId, opId) = ids
                     launchTransportCall {
                         val result = if (cleanupReason == CleanupReason.PENDING_AUTH_REJECT) {
                             runTransportCatching {
@@ -1327,6 +1324,7 @@ class SessionController(
                             enqueueControlOrFailClosed(
                                 Command.EndpointCleanupRpcFinished(
                                     cleanupId = cleanupId,
+                                    opId = opId,
                                     peerId = peerId,
                                     result = result,
                                     observedTokenAfterRpc = transport.observedAttemptToken(peerId),
@@ -1366,10 +1364,17 @@ class SessionController(
             else -> CleanupReason.PRE_INITIATION_CANCEL
         }
         val cleanupToken = currentAttempt.transportAttemptToken ?: adapterObservedToken
-        val cleanupId = beginEndpointCleanup(
+        val cleanupOpKind = when (cleanupReason) {
+            CleanupReason.PENDING_AUTH_REJECT -> CleanupOpKind.REJECT
+            CleanupReason.POST_INITIATION_CANCEL -> CleanupOpKind.DISCONNECT
+            CleanupReason.PRE_INITIATION_CANCEL -> CleanupOpKind.PRE_INIT_DISCONNECT
+            CleanupReason.ESTABLISHED_DISCONNECT -> CleanupOpKind.DISCONNECT
+        }
+        val (cleanupId, opId) = beginEndpointCleanup(
             peerId = timeout.peerId,
             attemptToken = cleanupToken,
             reason = cleanupReason,
+            opKind = cleanupOpKind,
         )
         _state.update { current ->
             activeSessionErrorMessage = null
@@ -1405,6 +1410,7 @@ class SessionController(
                 enqueueControlOrFailClosed(
                     Command.EndpointCleanupRpcFinished(
                         cleanupId = cleanupId,
+                        opId = opId,
                         peerId = timeout.peerId,
                         result = result,
                         observedTokenAfterRpc = transport.observedAttemptToken(timeout.peerId),
@@ -1737,39 +1743,12 @@ class SessionController(
                 }
             }
             cleanup.reason == CleanupReason.PRE_INITIATION_CANCEL -> {
-                // Upgrade PRE_INITIATION_CANCEL -> POST_INITIATION_CANCEL with a new cleanupId so
-                // any older cancel RPC completion can never release this upgraded quarantine, and
-                // explicitly reject the late initiated request without ever showing auth UI.
-                val upgradedCleanupId = nextCleanupId++
-                cleanupIdsByPeer[auth.peerId] = upgradedCleanupId
-                cleaningUpEndpoints[auth.peerId] = EndpointCleanup(
+                upgradeToPostInitiationCancel(
                     peerId = auth.peerId,
-                    attemptToken = auth.attemptToken,
-                    reason = CleanupReason.POST_INITIATION_CANCEL,
-                    state = CleanupState.AWAITING_RPC_AND_CALLBACK,
+                    existing = cleanup,
+                    observedToken = auth.attemptToken,
+                    logMessage = "Late initiation arrived during pre-initiation cancel (token=${auth.attemptToken}); upgraded to POST_INITIATION_CANCEL and rejecting explicitly.",
                 )
-                _state.update { state ->
-                    appendLog(
-                        state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                        "Late initiation arrived during pre-initiation cancel (token=${auth.attemptToken}); upgraded to POST_INITIATION_CANCEL and rejecting explicitly.",
-                    )
-                }
-                launchTransportCall {
-                    val result = runTransportCatching {
-                        transport.rejectConnection(auth.peerId, expectedAttemptToken = auth.attemptToken)
-                    }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
-                    if (!closeRequested.get()) {
-                        enqueueControlOrFailClosed(
-                            Command.EndpointCleanupRpcFinished(
-                                cleanupId = upgradedCleanupId,
-                                peerId = auth.peerId,
-                                result = result,
-                                observedTokenAfterRpc = transport.observedAttemptToken(auth.peerId),
-                            ),
-                            reason = "Control queue saturated during late-initiation rejection.",
-                        )
-                    }
-                }
             }
             cleanup.attemptToken != null && auth.attemptToken == cleanup.attemptToken -> {
                 // Duplicate initiation for the exact same already-quarantined lifecycle.
@@ -1799,15 +1778,135 @@ class SessionController(
         }
     }
 
+    private fun upgradeToPostInitiationCancel(
+        peerId: String,
+        existing: EndpointCleanup,
+        observedToken: Long?,
+        logMessage: String,
+    ) {
+        // Preserve every still-outstanding operation from the previous cleanup lineage, assign a
+        // fresh cleanupId, add the new reject op, and require ALL ops + matching terminal callback.
+        val upgradedCleanupId = nextCleanupId++
+        val rejectOpId = nextCleanupOpId++
+        val combinedOps = existing.operations + (rejectOpId to CleanupOpRecord(rejectOpId, CleanupOpKind.LATE_INIT_REJECT))
+        cleaningUpEndpoints[peerId] = EndpointCleanup(
+            cleanupId = upgradedCleanupId,
+            peerId = peerId,
+            attemptToken = observedToken,
+            reason = CleanupReason.POST_INITIATION_CANCEL,
+            state = if (existing.hasFailedOperations) CleanupState.FAILED else CleanupState.AWAITING_RPC_AND_CALLBACK,
+            operations = combinedOps,
+            terminalConfirmed = false,
+        )
+        _state.update { state ->
+            appendLog(
+                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                logMessage,
+            )
+        }
+        launchTransportCall {
+            val result = runTransportCatching {
+                transport.rejectConnection(peerId, expectedAttemptToken = observedToken)
+            }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+            if (!closeRequested.get()) {
+                enqueueControlOrFailClosed(
+                    Command.EndpointCleanupRpcFinished(
+                        cleanupId = upgradedCleanupId,
+                        opId = rejectOpId,
+                        peerId = peerId,
+                        result = result,
+                        observedTokenAfterRpc = transport.observedAttemptToken(peerId),
+                    ),
+                    reason = "Control queue saturated during late-initiation rejection.",
+                )
+            }
+        }
+    }
+
+    private fun handleConnectionEstablishedDuringQuarantine(
+        event: TransportEvent.ConnectionEstablished,
+        cleanup: EndpointCleanup,
+    ) {
+        val peerId = event.peer.peerId
+        if (cleanup.state == CleanupState.AMBIGUOUS_BLOCKED) {
+            _state.update { state ->
+                appendLog(
+                    state,
+                    "Ignored late ConnectionEstablished for AMBIGUOUS_BLOCKED endpoint (token=${event.attemptToken}).",
+                )
+            }
+            return
+        }
+
+        val identityPermitsDisconnect = when {
+            cleanup.state == CleanupState.PRE_INITIATION_DRAIN_UNPROVEN ||
+                cleanup.reason == CleanupReason.PRE_INITIATION_CANCEL ->
+                event.attemptToken != null
+            cleanup.attemptToken != null && event.attemptToken == cleanup.attemptToken -> true
+            cleanup.attemptToken == null && event.attemptToken == null -> true
+            else -> false
+        }
+
+        if (!identityPermitsDisconnect) {
+            markCleanupAmbiguous(
+                peerId = peerId,
+                existing = cleanup,
+                message = "Late ConnectionEstablished token (${event.attemptToken} vs ${cleanup.attemptToken}) conflicted with active cleanup; endpoint marked AMBIGUOUS_BLOCKED until closure.",
+            )
+            return
+        }
+
+        // Track a fresh disconnect operation inside the same endpoint lineage and invalidate any
+        // prior terminal confirmation because STATUS_OK arrived AFTER earlier rejection/terminal.
+        val upgradedCleanupId = nextCleanupId++
+        val disconnectOpId = nextCleanupOpId++
+        val combinedOps = cleanup.operations +
+            (disconnectOpId to CleanupOpRecord(disconnectOpId, CleanupOpKind.LATE_ESTABLISHED_DISCONNECT))
+        val targetToken = event.attemptToken ?: cleanup.attemptToken
+        cleaningUpEndpoints[peerId] = EndpointCleanup(
+            cleanupId = upgradedCleanupId,
+            peerId = peerId,
+            attemptToken = targetToken,
+            reason = CleanupReason.ESTABLISHED_DISCONNECT,
+            state = if (cleanup.hasFailedOperations) CleanupState.FAILED else CleanupState.AWAITING_RPC_AND_CALLBACK,
+            operations = combinedOps,
+            terminalConfirmed = false,
+        )
+        _state.update { state ->
+            appendLog(
+                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                "Late ConnectionEstablished during quarantine (token=$targetToken); scheduling tracked disconnect and invalidating prior terminal confirmation.",
+            )
+        }
+        launchTransportCall {
+            val result = runTransportCatching {
+                transport.disconnectFromPeer(peerId, expectedAttemptToken = targetToken)
+            }
+            if (!closeRequested.get()) {
+                enqueueControlOrFailClosed(
+                    Command.EndpointCleanupRpcFinished(
+                        cleanupId = upgradedCleanupId,
+                        opId = disconnectOpId,
+                        peerId = peerId,
+                        result = result,
+                        observedTokenAfterRpc = transport.observedAttemptToken(peerId),
+                    ),
+                    reason = "Control queue saturated during late ConnectionEstablished disconnect.",
+                )
+            }
+        }
+    }
+
     private fun rejectAndQuarantineCompetingEndpoint(
         peerId: String,
         attemptToken: Long?,
         logMessage: String,
     ) {
-        val cleanupId = beginEndpointCleanup(
+        val (cleanupId, opId) = beginEndpointCleanup(
             peerId = peerId,
             attemptToken = attemptToken,
             reason = CleanupReason.PENDING_AUTH_REJECT,
+            opKind = CleanupOpKind.REJECT,
         )
         _state.update { state ->
             appendLog(
@@ -1823,6 +1922,7 @@ class SessionController(
                 enqueueControlOrFailClosed(
                     Command.EndpointCleanupRpcFinished(
                         cleanupId = cleanupId,
+                        opId = opId,
                         peerId = peerId,
                         result = result,
                         observedTokenAfterRpc = transport.observedAttemptToken(peerId),
@@ -1837,16 +1937,74 @@ class SessionController(
         peerId: String,
         attemptToken: Long?,
         reason: CleanupReason,
-    ): Long {
+        opKind: CleanupOpKind,
+    ): Pair<Long, Long> {
         val cleanupId = nextCleanupId++
-        cleanupIdsByPeer[peerId] = cleanupId
+        val opId = nextCleanupOpId++
         cleaningUpEndpoints[peerId] = EndpointCleanup(
+            cleanupId = cleanupId,
             peerId = peerId,
             attemptToken = attemptToken,
             reason = reason,
             state = CleanupState.AWAITING_RPC_AND_CALLBACK,
+            operations = mapOf(opId to CleanupOpRecord(opId, opKind)),
         )
-        return cleanupId
+        return cleanupId to opId
+    }
+
+    private fun reconcileCleanupCompletion(
+        peerId: String,
+        updated: EndpointCleanup,
+        completionLog: String,
+    ) {
+        when {
+            updated.hasFailedOperations -> {
+                cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.FAILED)
+                _state.update { current ->
+                    appendLog(
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        "$completionLog Quarantine retained due to failed operation in cleanup lineage.",
+                        isError = true,
+                    )
+                }
+            }
+            updated.allOperationsSucceeded && updated.terminalConfirmed -> {
+                cleaningUpEndpoints.remove(peerId)
+                _state.update { current ->
+                    appendLog(
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        "Endpoint cleanup completed: all operations succeeded and matching terminal callback confirmed.",
+                    )
+                }
+            }
+            updated.hasPendingOperations && updated.terminalConfirmed -> {
+                cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.AWAITING_RPC_COMPLETION)
+                _state.update { current ->
+                    appendLog(
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        "$completionLog Awaiting remaining cleanup operation(s) before releasing quarantine.",
+                    )
+                }
+            }
+            updated.allOperationsSucceeded && !updated.terminalConfirmed -> {
+                cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.AWAITING_LIFECYCLE_CALLBACK)
+                _state.update { current ->
+                    appendLog(
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        "$completionLog Awaiting terminal lifecycle callback.",
+                    )
+                }
+            }
+            else -> {
+                cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.AWAITING_RPC_AND_CALLBACK)
+                _state.update { current ->
+                    appendLog(
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        completionLog,
+                    )
+                }
+            }
+        }
     }
 
     private fun tryConfirmCleanupFromLifecycle(peerId: String, eventToken: Long?, callbackLabel: String): Boolean {
@@ -1878,29 +2036,11 @@ class SessionController(
         if (!tokenMatches) {
             return false
         }
-        if (cleanup.rpcSucceeded) {
-            // Both signals satisfied: RPC already succeeded and matching terminal callback arrived.
-            cleaningUpEndpoints.remove(peerId)
-            cleanupIdsByPeer.remove(peerId)
-            _state.update { current ->
-                appendLog(
-                    current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                    "Endpoint cleanup confirmed: both RPC success and $callbackLabel received.",
-                )
-            }
-        } else {
-            // Remember terminal callback; keep quarantine active until cleanup RPC succeeds.
-            cleaningUpEndpoints[peerId] = cleanup.copy(
-                terminalConfirmed = true,
-                state = CleanupState.AWAITING_RPC_COMPLETION,
-            )
-            _state.update { current ->
-                appendLog(
-                    current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                    "Terminal callback ($callbackLabel) observed; awaiting cleanup RPC completion before releasing quarantine.",
-                )
-            }
-        }
+        reconcileCleanupCompletion(
+            peerId = peerId,
+            updated = cleanup.copy(terminalConfirmed = true),
+            completionLog = "Terminal callback ($callbackLabel) observed;",
+        )
         return true
     }
 
@@ -2062,6 +2202,11 @@ class SessionController(
                         attempt.localAccepted &&
                         attemptTokenMatchesForAuth(attempt.transportAttemptToken, event.attemptToken)
                 if (!matchesAcceptedPending) {
+                    val quarantinedCleanup = cleaningUpEndpoints[event.peer.peerId]
+                    if (quarantinedCleanup != null) {
+                        handleConnectionEstablishedDuringQuarantine(event, quarantinedCleanup)
+                        return
+                    }
                     val isUnconfirmedCurrentAttempt =
                         attempt != null &&
                             attempt.kind == AttemptKind.AUTHENTICATION &&
@@ -2070,13 +2215,13 @@ class SessionController(
                             !attempt.localAccepted
                     val peerInUseByDifferentLifecycle =
                         _state.value.connectedPeer?.peerId == event.peer.peerId ||
-                            (activeAttempt?.peerId == event.peer.peerId && !isUnconfirmedCurrentAttempt) ||
-                            cleaningUpEndpoints.containsKey(event.peer.peerId)
+                            (activeAttempt?.peerId == event.peer.peerId && !isUnconfirmedCurrentAttempt)
                     if (!peerInUseByDifferentLifecycle) {
-                        val cleanupId = beginEndpointCleanup(
+                        val (cleanupId, opId) = beginEndpointCleanup(
                             peerId = event.peer.peerId,
                             attemptToken = event.attemptToken,
                             reason = CleanupReason.ESTABLISHED_DISCONNECT,
+                            opKind = CleanupOpKind.DISCONNECT,
                         )
                         _state.update { state ->
                             appendLog(
@@ -2095,6 +2240,7 @@ class SessionController(
                                 enqueueControlOrFailClosed(
                                     Command.EndpointCleanupRpcFinished(
                                         cleanupId = cleanupId,
+                                        opId = opId,
                                         peerId = event.peer.peerId,
                                         result = result,
                                         observedTokenAfterRpc = transport.observedAttemptToken(event.peer.peerId),
@@ -2476,7 +2622,6 @@ class SessionController(
         activeAttempt = null
         clearPingSession()
         cleaningUpEndpoints.clear()
-        cleanupIdsByPeer.clear()
         pendingFailClosedReason.set(null)
         pendingTimeoutSignal.set(null)
         pendingAdvertisingCompletion.set(null)

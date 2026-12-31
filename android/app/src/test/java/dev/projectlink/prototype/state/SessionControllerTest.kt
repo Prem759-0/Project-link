@@ -1397,6 +1397,449 @@ class SessionControllerTest {
         assertEquals(1, transport.releaseCalls)
     }
 
+    // Task 3.3I.9 Test A: Old PRE_INIT_DISCONNECT still in flight during upgrade to POST_INITIATION_CANCEL.
+    // Completing the newer LATE_INIT_REJECT + matching terminal callback MUST NOT release quarantine
+    // while the original disconnect is still pending; quarantine clears ONLY after old disconnect succeeds too.
+    @Test
+    fun upgradeLineage_oldDisconnectStillInFlight_blocksUntilAllOpsAndTerminalComplete() = runTest(dispatcher) {
+        val disconnectGate = CompletableDeferred<Unit>()
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(
+            rejectGateProvider = { rejectGate },
+            disconnectGateProvider = { disconnectGate },
+        )
+        val controller = createController(transport)
+        val vm = PrototypeViewModel(sessionController = controller)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-a", "LINK-Temp-A"))
+        runCurrent()
+
+        // Start PRE_INIT_DISCONNECT (suspended on disconnectGate).
+        controller.disconnect()
+        runCurrent()
+        assertEquals(listOf("ep-a" to null), transport.disconnectCalls)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-a"))
+
+        // Upgrade via late ConnectionInitiated while old disconnect is still in flight.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-a", "LINK-Temp-A", "1010", isIncoming = false, attemptToken = 101L)
+            )
+        )
+        runCurrent()
+        assertEquals(listOf("ep-a" to 101L), transport.rejectCalls)
+        assertNull(controller.state.value.pendingAuthentication)
+        assertNull(vm.uiState.value.pendingAuthentication)
+        assertNull(vm.uiState.value.connectedPeer)
+        assertTrue(vm.uiState.value.screen != PrototypeScreen.AUTHENTICATION)
+
+        // Complete newer reject AND matching terminal callback FIRST -> MUST stay quarantined!
+        rejectGate.complete(Result.success(Unit))
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionRejected("ep-a", "rejected", attemptToken = 101L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-a"))
+        assertTrue(
+            controller.state.value.sessionLog.any {
+                it.message.contains("remaining cleanup operation", ignoreCase = true)
+            }
+        )
+
+        // Same-peer requestConnection MUST NOT be invoked while old disconnect is still in flight.
+        controller.connectToPeer(DiscoveredPeer("ep-a", "LINK-Temp-A"))
+        runCurrent()
+        assertEquals(1, transport.requestConnectionCalls)
+
+        // Completing old disconnect finishes the final signal -> quarantine released!
+        disconnectGate.complete(Unit)
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-a"))
+        controller.close()
+        runCurrent()
+    }
+
+    // Task 3.3I.9 Test B: Original PRE_INIT_DISCONNECT fails AFTER newer reject + terminal succeeded.
+    // Quarantine MUST remain FAILED until close() and surface the error to both controller and ViewModel.
+    @Test
+    fun upgradeLineage_oldDisconnectFailsAfterNewerSuccess_retainsFailedQuarantine() = runTest(dispatcher) {
+        val disconnectGate = CompletableDeferred<Unit>()
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(
+            rejectGateProvider = { rejectGate },
+            disconnectGateProvider = { disconnectGate },
+            throwOnDisconnect = true,
+        )
+        val controller = createController(transport)
+        val vm = PrototypeViewModel(sessionController = controller)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-b", "LINK-Temp-B"))
+        runCurrent()
+        controller.disconnect()
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-b", "LINK-Temp-B", "2020", isIncoming = false, attemptToken = 202L)
+            )
+        )
+        runCurrent()
+
+        rejectGate.complete(Result.success(Unit))
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionRejected("ep-b", "rejected", attemptToken = 202L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-b"))
+
+        // Old disconnect fails now -> FAILED quarantine MUST remain!
+        disconnectGate.complete(Unit)
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-b"))
+        assertTrue(controller.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+        assertTrue(vm.uiState.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+
+        controller.connectToPeer(DiscoveredPeer("ep-b", "LINK-Temp-B"))
+        runCurrent()
+        assertEquals(1, transport.requestConnectionCalls)
+        controller.close()
+        runCurrent()
+    }
+
+    // Task 3.3I.9 Test C: Original PRE_INIT_DISCONNECT completes BEFORE newer LATE_INIT_REJECT.
+    // Endpoint MUST stay quarantined until newer reject AND matching terminal both complete.
+    @Test
+    fun upgradeLineage_oldDisconnectCompletesBeforeNewerReject_awaitsBothRejectAndTerminal() = runTest(dispatcher) {
+        val disconnectGate = CompletableDeferred<Unit>()
+        val rejectGate = CompletableDeferred<Result<Unit>>()
+        val transport = TrackingFakeTransport(
+            rejectGateProvider = { rejectGate },
+            disconnectGateProvider = { disconnectGate },
+        )
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-c", "LINK-Temp-C"))
+        runCurrent()
+        controller.disconnect()
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-c", "LINK-Temp-C", "3030", isIncoming = false, attemptToken = 303L)
+            )
+        )
+        runCurrent()
+
+        // Old disconnect succeeds FIRST -> still quarantined awaiting reject + terminal.
+        disconnectGate.complete(Unit)
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-c"))
+
+        // Terminal arrives second -> still quarantined awaiting reject RPC.
+        transport.emit(TransportEvent.ConnectionRejected("ep-c", "rejected", attemptToken = 303L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-c"))
+
+        // Newer reject RPC succeeds last -> released!
+        rejectGate.complete(Result.success(Unit))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-c"))
+        controller.close()
+        runCurrent()
+    }
+
+    // Task 3.3I.9 Test D: Late ConnectionEstablished during POST_INITIATION_CANCEL (even after an
+    // earlier ConnectionRejected already marked terminalConfirmed = true) MUST never create a
+    // connected session/UI/ping-pong, MUST schedule a tracked disconnect, MUST invalidate prior
+    // terminal confirmation, and MUST require fresh Disconnected + all ops before releasing.
+    @Test
+    fun lateConnectionEstablishedDuringPostInitiationCancel_invalidatesTerminalAndDisconnectsTracked() =
+        runTest(dispatcher) {
+            val preDisconnectGate = CompletableDeferred<Unit>()
+            val rejectGate = CompletableDeferred<Result<Unit>>()
+            val lateDisconnectGate = CompletableDeferred<Unit>()
+            val disconnectGates = ArrayDeque(listOf(preDisconnectGate, lateDisconnectGate))
+            val transport = TrackingFakeTransport(
+                rejectGateProvider = { rejectGate },
+                disconnectGateProvider = { disconnectGates.removeFirstOrNull() },
+            )
+            val controller = createController(transport)
+            val vm = PrototypeViewModel(sessionController = controller)
+            runCurrent()
+
+            controller.startDiscovery()
+            runCurrent()
+            controller.connectToPeer(DiscoveredPeer("ep-d", "LINK-Temp-D"))
+            runCurrent()
+            controller.disconnect()
+            runCurrent()
+
+            transport.emit(
+                TransportEvent.ConnectionInitiated(
+                    PendingAuthentication("ep-d", "LINK-Temp-D", "4040", isIncoming = false, attemptToken = 404L)
+                )
+            )
+            runCurrent()
+
+            // Earlier ConnectionRejected confirms terminal while ops are still pending.
+            transport.emit(TransportEvent.ConnectionRejected("ep-d", "rejected", attemptToken = 404L))
+            runCurrent()
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+
+            // Unexpected late ConnectionEstablished arrives for the same token 404L!
+            transport.emit(
+                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-d", "LINK-Temp-D"), attemptToken = 404L)
+            )
+            runCurrent()
+
+            // MUST NOT expose connected peer, auth UI, or allow ping/pong.
+            assertNull(controller.state.value.connectedPeer)
+            assertNull(vm.uiState.value.connectedPeer)
+            assertNull(vm.uiState.value.pendingAuthentication)
+            assertTrue(vm.uiState.value.screen != PrototypeScreen.CONNECTED)
+            controller.sendPing()
+            runCurrent()
+            assertEquals(0, transport.sentPayloads.size)
+
+            // Tracked disconnect MUST have been scheduled with expectedAttemptToken = 404L.
+            assertEquals(listOf("ep-d" to null, "ep-d" to 404L), transport.disconnectCalls)
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+
+            // Completing all three ops (pre-disconnect, reject, late-disconnect) MUST STILL stay
+            // quarantined because prior terminalConfirmed was invalidated!
+            preDisconnectGate.complete(Unit)
+            rejectGate.complete(Result.success(Unit))
+            lateDisconnectGate.complete(Unit)
+            runCurrent()
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+
+            // ConnectionRejected must NOT satisfy ESTABLISHED_DISCONNECT; only Disconnected does.
+            transport.emit(TransportEvent.ConnectionRejected("ep-d", "not enough", attemptToken = 404L))
+            runCurrent()
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+
+            // Same-peer requestConnection stays blocked.
+            controller.connectToPeer(DiscoveredPeer("ep-d", "LINK-Temp-D"))
+            runCurrent()
+            assertEquals(1, transport.requestConnectionCalls)
+
+            // Fresh Disconnected for 404L releases quarantine cleanly.
+            transport.emit(TransportEvent.Disconnected("ep-d", "disconnected", attemptToken = 404L))
+            runCurrent()
+            assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-d"))
+            controller.close()
+            runCurrent()
+        }
+
+    // Task 3.3I.9 Test E: Late ConnectionEstablished during PRE_INITIATION_DRAIN_UNPROVEN.
+    // Non-null token schedules tracked disconnect; null token fails closed as AMBIGUOUS_BLOCKED.
+    @Test
+    fun lateConnectionEstablishedDuringPreInitiationDrainUnproven_disconnectsOrBlocksAmbiguous() =
+        runTest(dispatcher) {
+            // Case E1: Non-null attemptToken -> tracked disconnect without auth/connected UI.
+            val disconnectGates = ArrayDeque<CompletableDeferred<Unit>>()
+            val secondDisconnectGate = CompletableDeferred<Unit>()
+            val transportE1 = TrackingFakeTransport(
+                disconnectGateProvider = { disconnectGates.removeFirstOrNull() },
+            )
+            val controllerE1 = createController(transportE1)
+            val vmE1 = PrototypeViewModel(sessionController = controllerE1)
+            runCurrent()
+
+            controllerE1.startDiscovery()
+            runCurrent()
+            controllerE1.connectToPeer(DiscoveredPeer("ep-e1", "LINK-Temp-E1"))
+            runCurrent()
+            controllerE1.disconnect()
+            runCurrent()
+            assertTrue(controllerE1.state.value.pendingCleanupPeerIds.contains("ep-e1"))
+            assertTrue(controllerE1.state.value.sessionLog.any { it.message.contains("PRE_INITIATION_DRAIN_UNPROVEN") })
+
+            disconnectGates.add(secondDisconnectGate)
+            transportE1.emit(
+                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-e1", "LINK-Temp-E1"), attemptToken = 505L)
+            )
+            runCurrent()
+            assertNull(controllerE1.state.value.connectedPeer)
+            assertNull(vmE1.uiState.value.connectedPeer)
+            assertNull(vmE1.uiState.value.pendingAuthentication)
+            assertEquals(listOf("ep-e1" to null, "ep-e1" to 505L), transportE1.disconnectCalls)
+            assertTrue(controllerE1.state.value.pendingCleanupPeerIds.contains("ep-e1"))
+
+            secondDisconnectGate.complete(Unit)
+            runCurrent()
+            assertTrue(controllerE1.state.value.pendingCleanupPeerIds.contains("ep-e1"))
+            transportE1.emit(TransportEvent.Disconnected("ep-e1", "disconnected", attemptToken = 505L))
+            runCurrent()
+            assertFalse(controllerE1.state.value.pendingCleanupPeerIds.contains("ep-e1"))
+
+            // Case E2: Null attemptToken -> AMBIGUOUS_BLOCKED until close(), no disconnect sent.
+            val transportE2 = TrackingFakeTransport()
+            val controllerE2 = createController(transportE2)
+            val vmE2 = PrototypeViewModel(sessionController = controllerE2)
+            runCurrent()
+
+            controllerE2.startDiscovery()
+            runCurrent()
+            controllerE2.connectToPeer(DiscoveredPeer("ep-e2", "LINK-Temp-E2"))
+            runCurrent()
+            controllerE2.disconnect()
+            runCurrent()
+            assertEquals(1, transportE2.disconnectCalls.size)
+
+            transportE2.emit(
+                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-e2", "LINK-Temp-E2"), attemptToken = null)
+            )
+            runCurrent()
+            assertNull(controllerE2.state.value.connectedPeer)
+            assertNull(vmE2.uiState.value.connectedPeer)
+            assertNull(vmE2.uiState.value.pendingAuthentication)
+            assertEquals(1, transportE2.disconnectCalls.size)
+            assertTrue(controllerE2.state.value.errorMessage?.contains("AMBIGUOUS_BLOCKED") == true)
+            assertTrue(vmE2.uiState.value.errorMessage?.contains("AMBIGUOUS_BLOCKED") == true)
+            assertTrue(controllerE2.state.value.pendingCleanupPeerIds.contains("ep-e2"))
+
+            transportE2.emit(TransportEvent.Disconnected("ep-e2", "disconnected", attemptToken = null))
+            runCurrent()
+            assertTrue(controllerE2.state.value.pendingCleanupPeerIds.contains("ep-e2"))
+
+            controllerE2.close()
+            runCurrent()
+            assertTrue(controllerE2.state.value.isClosed)
+            assertTrue(controllerE2.state.value.pendingCleanupPeerIds.isEmpty())
+            controllerE1.close()
+            runCurrent()
+        }
+
+    // Task 3.3I.9 Test G: Additional operation orderings — terminal before both ops,
+    // old op fails after newer op succeeded, stale completion after new lifecycle, and close()
+    // while both upgrade ops are pending.
+    @Test
+    fun upgradeLineage_terminalBeforeBoth_oldFailureAfterNewSuccess_andCloseDuringPendingOps() =
+        runTest(dispatcher) {
+            // G1: Terminal arrives BEFORE both ops; old disconnect completes, then new reject completes.
+            val dcG1 = CompletableDeferred<Unit>()
+            val rejG1 = CompletableDeferred<Result<Unit>>()
+            val tG1 = TrackingFakeTransport(
+                rejectGateProvider = { rejG1 },
+                disconnectGateProvider = { dcG1 },
+            )
+            val cG1 = createController(tG1)
+            runCurrent()
+            cG1.startDiscovery()
+            runCurrent()
+            cG1.connectToPeer(DiscoveredPeer("ep-g1", "LINK-Temp-G1"))
+            runCurrent()
+            cG1.disconnect()
+            runCurrent()
+            tG1.emit(
+                TransportEvent.ConnectionInitiated(
+                    PendingAuthentication("ep-g1", "LINK-Temp-G1", "6060", isIncoming = false, attemptToken = 606L)
+                )
+            )
+            runCurrent()
+            tG1.emit(TransportEvent.ConnectionRejected("ep-g1", "early terminal", attemptToken = 606L))
+            runCurrent()
+            assertTrue(cG1.state.value.pendingCleanupPeerIds.contains("ep-g1"))
+            dcG1.complete(Unit)
+            runCurrent()
+            assertTrue(cG1.state.value.pendingCleanupPeerIds.contains("ep-g1"))
+            rejG1.complete(Result.success(Unit))
+            runCurrent()
+            assertFalse(cG1.state.value.pendingCleanupPeerIds.contains("ep-g1"))
+
+            // G2: New reject succeeds first, then old disconnect fails (no terminal yet) -> FAILED retained
+            // even after terminal subsequently arrives; new lifecycle on another peer still unaffected.
+            val dcG2 = CompletableDeferred<Unit>()
+            val rejG2 = CompletableDeferred<Result<Unit>>()
+            val tG2 = TrackingFakeTransport(
+                rejectGateProvider = { rejG2 },
+                disconnectGateProvider = { dcG2 },
+                throwOnDisconnect = true,
+            )
+            val cG2 = createController(tG2)
+            runCurrent()
+            cG2.startDiscovery()
+            runCurrent()
+            cG2.connectToPeer(DiscoveredPeer("ep-g2", "LINK-Temp-G2"))
+            runCurrent()
+            cG2.disconnect()
+            runCurrent()
+            tG2.emit(
+                TransportEvent.ConnectionInitiated(
+                    PendingAuthentication("ep-g2", "LINK-Temp-G2", "7070", isIncoming = false, attemptToken = 707L)
+                )
+            )
+            runCurrent()
+            rejG2.complete(Result.success(Unit))
+            runCurrent()
+            dcG2.complete(Unit)
+            runCurrent()
+            assertTrue(cG2.state.value.pendingCleanupPeerIds.contains("ep-g2"))
+            assertTrue(cG2.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+            tG2.emit(TransportEvent.ConnectionRejected("ep-g2", "late terminal", attemptToken = 707L))
+            runCurrent()
+            assertTrue(cG2.state.value.pendingCleanupPeerIds.contains("ep-g2"))
+
+            // G3: close() while both PRE_INIT_DISCONNECT and LATE_INIT_REJECT are pending.
+            val dcG3 = CompletableDeferred<Unit>()
+            val rejG3 = CompletableDeferred<Result<Unit>>()
+            val tG3 = TrackingFakeTransport(
+                rejectGateProvider = { rejG3 },
+                disconnectGateProvider = { dcG3 },
+            )
+            val cG3 = createController(tG3)
+            runCurrent()
+            cG3.startDiscovery()
+            runCurrent()
+            cG3.connectToPeer(DiscoveredPeer("ep-g3", "LINK-Temp-G3"))
+            runCurrent()
+            cG3.disconnect()
+            runCurrent()
+            tG3.emit(
+                TransportEvent.ConnectionInitiated(
+                    PendingAuthentication("ep-g3", "LINK-Temp-G3", "8080", isIncoming = false, attemptToken = 808L)
+                )
+            )
+            runCurrent()
+            cG3.close()
+            runCurrent()
+            assertTrue(cG3.state.value.isClosed)
+            assertTrue(cG3.state.value.pendingCleanupPeerIds.isEmpty())
+            assertEquals(1, tG3.releaseCalls)
+            dcG3.complete(Unit)
+            rejG3.complete(Result.success(Unit))
+            runCurrent()
+            assertTrue(cG3.state.value.isClosed)
+            assertEquals(1, tG3.releaseCalls)
+
+            // G4: Stale duplicate/post-retirement lifecycle callbacks after G1 started a fresh attempt
+            // MUST NOT touch the new attempt.
+            tG1.emit(
+                TransportEvent.ConnectionInitiated(
+                    PendingAuthentication("ep-g1", "LINK-Temp-G1-NEW", "9090", isIncoming = true, attemptToken = 607L)
+                )
+            )
+            runCurrent()
+            assertEquals("9090", cG1.state.value.pendingAuthentication?.authToken)
+            tG1.emit(TransportEvent.ConnectionRejected("ep-g1", "stale dup", attemptToken = 606L))
+            tG1.emit(TransportEvent.Disconnected("ep-g1", "stale dc", attemptToken = 606L))
+            runCurrent()
+            assertEquals("9090", cG1.state.value.pendingAuthentication?.authToken)
+            assertTrue(cG1.state.value.pendingCleanupPeerIds.isEmpty())
+
+            cG1.close()
+            cG2.close()
+            runCurrent()
+        }
+
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
         transport: TrackingFakeTransport,
         controller: SessionController,
@@ -1476,6 +1919,8 @@ class SessionControllerTest {
         val acceptedPeers = mutableListOf<String>()
         val rejectedPeers = mutableListOf<String>()
         val disconnectedPeers = mutableListOf<String>()
+        val rejectCalls = mutableListOf<Pair<String, Long?>>()
+        val disconnectCalls = mutableListOf<Pair<String, Long?>>()
         val sentPayloads = mutableListOf<ByteArray>()
 
         suspend fun emit(event: TransportEvent) = _events.emit(event)
@@ -1515,6 +1960,7 @@ class SessionControllerTest {
         }
         override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?): Result<Unit> {
             rejectedPeers.add(peerId)
+            rejectCalls.add(peerId to expectedAttemptToken)
             val gate = rejectGateProvider?.invoke()
             return gate?.await() ?: Result.success(Unit)
         }
@@ -1524,6 +1970,7 @@ class SessionControllerTest {
         }
         override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) {
             disconnectedPeers.add(peerId)
+            disconnectCalls.add(peerId to expectedAttemptToken)
             disconnectGateProvider?.invoke()?.await()
             if (throwOnDisconnect) throw IllegalStateException("disconnect RPC failed")
         }

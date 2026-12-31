@@ -254,7 +254,7 @@ internal class EndpointLifecycleRegistry {
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
             return CancellationStart.Ambiguous(opId = null, token = existing.token.takeIf { it > 0L })
         }
-        if (expectedToken != null && existing.token > 0L && existing.token != expectedToken) {
+        if (expectedToken != null && existing.token != expectedToken) {
             return CancellationStart.TokenMismatch(existing.token)
         }
         val opId = nextCancellationOpId++
@@ -274,8 +274,21 @@ internal class EndpointLifecycleRegistry {
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
             return CancelCompletionOutcome.Ambiguous(existing.token)
         }
-        if (expectedToken != null && existing.token > 0L && existing.token != expectedToken) {
+        if (expectedToken != null && existing.token != expectedToken) {
             return CancelCompletionOutcome.TokenMismatch(existing.token)
+        }
+        if (opId !in existing.activeCancellationIds) {
+            // Duplicate or stale op completion must not disturb remaining ops or newer lifecycle.
+            return if (existing.activeCancellationIds.isNotEmpty()) {
+                CancelCompletionOutcome.CancellationsStillInFlight(
+                    token = existing.token.takeIf { it > 0L },
+                    remainingOps = existing.activeCancellationIds.size,
+                )
+            } else if (existing.token > 0L) {
+                CancelCompletionOutcome.AwaitingTerminalCallback(existing.token)
+            } else {
+                CancelCompletionOutcome.AlreadyCleared
+            }
         }
         val remainingIds = existing.activeCancellationIds - opId
         val updated = existing.copy(activeCancellationIds = remainingIds)
@@ -330,6 +343,25 @@ internal class EndpointLifecycleRegistry {
         return existing.token.takeIf { it > 0L }
     }
 
+    /**
+     * Fail-closed reuse barrier consulted before `connectionsClient.requestConnection()`.
+     *
+     * Refuses a new outgoing request whenever the endpoint still has any unresolved lifecycle
+     * record (initiated, connected, cancelling, awaiting terminal callback, or ambiguous).
+     * Note: absence of a registry record does NOT prove a prior controller-side tombstone
+     * (`PRE_INITIATION_DRAIN_UNPROVEN`) is safe to clear.
+     */
+    fun checkRequestAllowed(endpointId: String): Result<Unit> = synchronized(lock) {
+        val existing = records[endpointId] ?: return Result.success(Unit)
+        return Result.failure(
+            IllegalStateException(
+                "Blocked requestConnection for endpoint $endpointId: unresolved lifecycle " +
+                    "(phase=${existing.phase}, token=${existing.token}, activeCancelOps=${existing.activeCancellationIds.size}, " +
+                    "terminalObserved=${existing.terminalObserved})."
+            )
+        )
+    }
+
     fun observedToken(endpointId: String): Long? = synchronized(lock) {
         records[endpointId]?.token?.takeIf { it > 0L }
     }
@@ -345,6 +377,18 @@ internal class EndpointLifecycleRegistry {
     fun clear() = synchronized(lock) {
         records.clear()
     }
+}
+
+internal suspend fun executeRequestConnectionWithRegistry(
+    registry: EndpointLifecycleRegistry,
+    peerId: String,
+    invokeRequest: suspend () -> Unit,
+): Result<Unit> {
+    val allowed = registry.checkRequestAllowed(peerId)
+    if (allowed.isFailure) {
+        return allowed
+    }
+    return runTransportCatching { invokeRequest() }
 }
 
 internal suspend fun executeRejectWithRegistry(
@@ -724,16 +768,19 @@ class NearbyConnectionsAdapter(
         peerId: String,
     ): Result<Unit> {
         if (released.get()) return releasedFailure()
-        return runTransportCatching {
-            connectionsClient
-                .requestConnection(
-                    localDisplayName,
-                    peerId,
-                    connectionLifecycleCallback,
-                )
-                .awaitResult()
-            Unit
-        }
+        return executeRequestConnectionWithRegistry(
+            registry = lifecycleRegistry,
+            peerId = peerId,
+            invokeRequest = {
+                connectionsClient
+                    .requestConnection(
+                        localDisplayName,
+                        peerId,
+                        connectionLifecycleCallback,
+                    )
+                    .awaitResult()
+            },
+        )
     }
 
     override suspend fun acceptConnection(peerId: String): Result<Unit> {

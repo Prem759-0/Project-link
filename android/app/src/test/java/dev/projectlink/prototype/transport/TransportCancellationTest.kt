@@ -5,6 +5,7 @@ import dev.projectlink.prototype.nearby.EndpointLifecycleRegistry
 import dev.projectlink.prototype.nearby.awaitTaskOutcome
 import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
 import dev.projectlink.prototype.nearby.executeRejectWithRegistry
+import dev.projectlink.prototype.nearby.executeRequestConnectionWithRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -391,5 +392,154 @@ class TransportCancellationTest {
         val other = registry.onInitiated("ep-b")
         assertTrue(other is EndpointLifecycleRegistry.InitiationDecision.Accepted)
         assertFalse(registry.isAmbiguous("ep-b"))
+    }
+
+    // Task 3.3I.9: Strict token matching rejects non-null expectedToken against token 0L,
+    // while null expectedToken continues to work for legitimate pre-initiation cancellation.
+    @Test
+    fun endpointLifecycleRegistry_strictTokenMatching_rejectsNonNullAgainstZeroToken() = runTest {
+        val registry = EndpointLifecycleRegistry()
+
+        // Arm pre-initiation cancellation -> record exists with token = 0L.
+        val preInit = registry.beginCancellation("ep-zero") as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertNull(preInit.token)
+
+        // Non-null expectedToken MUST NOT match token 0L in beginCancellation or completeCancellation.
+        assertEquals(
+            EndpointLifecycleRegistry.CancellationStart.TokenMismatch(0L),
+            registry.beginCancellation("ep-zero", expectedToken = 1L),
+        )
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.TokenMismatch(0L),
+            registry.completeCancellation("ep-zero", opId = preInit.opId, expectedToken = 1L),
+        )
+
+        var rejectInvocations = 0
+        var disconnectInvocations = 0
+        val rejectMismatch = executeRejectWithRegistry(
+            registry = registry,
+            peerId = "ep-zero",
+            expectedAttemptToken = 1L,
+            invokeReject = { rejectInvocations++ },
+        )
+        assertTrue(rejectMismatch.isFailure)
+        assertEquals(0, rejectInvocations)
+
+        var disconnectThrew = false
+        try {
+            executeDisconnectWithRegistry(
+                registry = registry,
+                peerId = "ep-zero",
+                expectedAttemptToken = 1L,
+                invokeDisconnect = { disconnectInvocations++ },
+            )
+        } catch (_: IllegalStateException) {
+            disconnectThrew = true
+        }
+        assertTrue(disconnectThrew)
+        assertEquals(0, disconnectInvocations)
+
+        // Legitimate null expectedToken still completes and clears pre-initiation record.
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.ClearedWithoutInitiation,
+            registry.completeCancellation("ep-zero", opId = preInit.opId, expectedToken = null),
+        )
+        assertFalse(registry.hasRecord("ep-zero"))
+    }
+
+    // Task 3.3I.9: Duplicate opId completion and stale opId completion after a new lifecycle starts
+    // must not disturb remaining in-flight ops or the newer lifecycle.
+    @Test
+    fun endpointLifecycleRegistry_duplicateAndStaleOpCompletion_neverDisturbsActiveOrNewerLifecycle() {
+        val registry = EndpointLifecycleRegistry()
+
+        // Two overlapping cancellations during an initiated lifecycle.
+        val dcStart = registry.beginCancellation("ep-dup") as EndpointLifecycleRegistry.CancellationStart.Armed
+        val initiated = registry.onInitiated("ep-dup") as EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation
+        val rejStart = registry.beginCancellation("ep-dup", expectedToken = initiated.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+
+        // Complete disconnect once, then duplicate it -> reject op MUST remain in flight.
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.CancellationsStillInFlight(initiated.token, 1),
+            registry.completeCancellation("ep-dup", opId = dcStart.opId),
+        )
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.CancellationsStillInFlight(initiated.token, 1),
+            registry.completeCancellation("ep-dup", opId = dcStart.opId),
+        )
+        assertTrue(registry.hasRecord("ep-dup"))
+
+        // Complete reject, then terminal -> retired.
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(initiated.token),
+            registry.completeCancellation("ep-dup", opId = rejStart.opId, expectedToken = initiated.token),
+        )
+        assertEquals(initiated.token, registry.onTerminal("ep-dup"))
+        assertFalse(registry.hasRecord("ep-dup"))
+
+        // Brand-new lifecycle begins; stale completion for old opId (even with null expectedToken)
+        // must NOT disturb the newer lifecycle record.
+        val fresh = registry.onInitiated("ep-dup") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertTrue(fresh.token > initiated.token)
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(fresh.token),
+            registry.completeCancellation("ep-dup", opId = dcStart.opId, expectedToken = null),
+        )
+        assertEquals(fresh.token, registry.observedToken("ep-dup"))
+    }
+
+    // Task 3.3I.9 Test F: Adapter requestConnection reuse barrier blocks active cancellation,
+    // terminal-awaiting state, and AMBIGUOUS_BLOCKED; permits after full retirement; keeps endpoints independent.
+    @Test
+    fun adapterRequestConnectionBarrier_blocksUnresolvedLifecyclesAndIsolatesEndpoints() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        var invokeCount = 0
+
+        // 1. Active cancellation (pre-initiation) blocks requestConnection.
+        val preInit = registry.beginCancellation("ep-blk") as EndpointLifecycleRegistry.CancellationStart.Armed
+        val blockedCancelling = executeRequestConnectionWithRegistry(registry, "ep-blk") { invokeCount++ }
+        assertTrue(blockedCancelling.isFailure)
+        assertEquals(0, invokeCount)
+
+        // Independent endpoint is allowed immediately.
+        val allowedOther = executeRequestConnectionWithRegistry(registry, "ep-indep") { invokeCount++ }
+        assertTrue(allowedOther.isSuccess)
+        assertEquals(1, invokeCount)
+
+        // 2. Late initiation + cancel RPC finished -> still awaiting terminal callback -> blocked.
+        val late = registry.onInitiated("ep-blk") as EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(late.token),
+            registry.completeCancellation("ep-blk", opId = preInit.opId),
+        )
+        val blockedAwaitingTerminal = executeRequestConnectionWithRegistry(registry, "ep-blk") { invokeCount++ }
+        assertTrue(blockedAwaitingTerminal.isFailure)
+        assertEquals(1, invokeCount)
+
+        // 3. After full retirement -> requestConnection is permitted.
+        assertEquals(late.token, registry.onTerminal("ep-blk"))
+        assertFalse(registry.hasRecord("ep-blk"))
+        val allowedAfterRetire = executeRequestConnectionWithRegistry(registry, "ep-blk") { invokeCount++ }
+        assertTrue(allowedAfterRetire.isSuccess)
+        assertEquals(2, invokeCount)
+
+        // 4. Active connected lifecycle blocks reuse; AMBIGUOUS_BLOCKED stays blocked even after onTerminal.
+        val active = registry.onInitiated("ep-amb") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(active.token), registry.onConnected("ep-amb"))
+        val blockedConnected = executeRequestConnectionWithRegistry(registry, "ep-amb") { invokeCount++ }
+        assertTrue(blockedConnected.isFailure)
+        assertEquals(2, invokeCount)
+
+        val conflict = registry.onInitiated("ep-amb")
+        assertTrue(conflict is EndpointLifecycleRegistry.InitiationDecision.Ambiguous)
+        assertEquals(active.token, registry.onTerminal("ep-amb"))
+        val blockedAmbiguous = executeRequestConnectionWithRegistry(registry, "ep-amb") { invokeCount++ }
+        assertTrue(blockedAmbiguous.isFailure)
+        assertEquals(2, invokeCount)
+
+        // Independent endpoint still succeeds.
+        val allowedIndep2 = executeRequestConnectionWithRegistry(registry, "ep-indep-2") { invokeCount++ }
+        assertTrue(allowedIndep2.isSuccess)
+        assertEquals(3, invokeCount)
     }
 }
