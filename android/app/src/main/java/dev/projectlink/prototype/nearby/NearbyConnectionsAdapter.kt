@@ -32,9 +32,11 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
@@ -84,6 +86,19 @@ internal suspend fun <T> awaitTaskOutcome(
  * - Never persists trusted-device state.
  * - Never swallows `CancellationException` in suspend transport operations.
  * - Rejects new transport calls and drops late callbacks after [release].
+ *
+ * Callback provenance limitation:
+ * - Google Nearby Connections `ConnectionLifecycleCallback` supplies only `endpointId` (no
+ *   caller-supplied attempt handle). This adapter assigns monotonic `attemptToken` values on
+ *   `onConnectionInitiated` and carries them through `onConnectionResult` / `onDisconnected` so
+ *   downstream state machines can distinguish sequential lifecycles. It cannot prove wire-level
+ *   provenance if Play services itself delivered overlapping callbacks for the same `endpointId`;
+ *   `SessionController` therefore also quarantines endpoints whose cleanup is unresolved.
+ *
+ * Overload isolation:
+ * - Control/lifecycle events and payload events use separate bounded buffers merged into [events]
+ *   so a high-rate peer flooding BYTES payloads cannot evict authentication, connection, rejection,
+ *   or disconnect events.
  */
 class NearbyConnectionsAdapter(
     context: Context,
@@ -96,15 +111,25 @@ class NearbyConnectionsAdapter(
 
     private val released = AtomicBoolean(false)
 
-    private val _events = MutableSharedFlow<TransportEvent>(
+    private val _controlEvents = MutableSharedFlow<TransportEvent>(
         replay = 0,
-        extraBufferCapacity = 64,
+        extraBufferCapacity = CONTROL_EVENT_BUFFER_CAPACITY,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    private val _payloadEvents = MutableSharedFlow<TransportEvent>(
+        replay = 0,
+        extraBufferCapacity = PAYLOAD_EVENT_BUFFER_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_LATEST,
+    )
     override val transportLabel: String = "Google Nearby Connections (P2P_POINT_TO_POINT)"
-    override val events: Flow<TransportEvent> = _events.asSharedFlow()
+    override val events: Flow<TransportEvent> = merge(
+        _controlEvents.asSharedFlow(),
+        _payloadEvents.asSharedFlow(),
+    )
 
     private val knownEndpointNames = ConcurrentHashMap<String, String>()
+    private val activeAttemptTokens = ConcurrentHashMap<String, Long>()
+    private val nextAttemptToken = AtomicLong(1L)
 
     private val strategy: Strategy = Strategy.P2P_POINT_TO_POINT
 
@@ -112,7 +137,7 @@ class NearbyConnectionsAdapter(
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
             if (released.get()) return
             knownEndpointNames[endpointId] = info.endpointName
-            _events.tryEmit(
+            _controlEvents.tryEmit(
                 TransportEvent.PeerFound(
                     DiscoveredPeer(
                         id = endpointId,
@@ -125,7 +150,7 @@ class NearbyConnectionsAdapter(
         override fun onEndpointLost(endpointId: String) {
             if (released.get()) return
             knownEndpointNames.remove(endpointId)
-            _events.tryEmit(TransportEvent.PeerLost(endpointId))
+            _controlEvents.tryEmit(TransportEvent.PeerLost(endpointId))
         }
     }
 
@@ -133,7 +158,7 @@ class NearbyConnectionsAdapter(
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             if (released.get()) return
             if (payload.type != Payload.Type.BYTES) {
-                _events.tryEmit(
+                _controlEvents.tryEmit(
                     TransportEvent.ErrorOccurred(
                         "Ignored non-BYTES payload (type=${payload.type}) from temporary peer."
                     )
@@ -143,14 +168,14 @@ class NearbyConnectionsAdapter(
 
             val bytes = payload.asBytes()
             if (bytes == null) {
-                _events.tryEmit(
+                _controlEvents.tryEmit(
                     TransportEvent.ErrorOccurred("Received empty/null BYTES payload.")
                 )
                 return
             }
 
             if (bytes.size > PingPongProtocol.NEARBY_HARD_LIMIT_BYTES) {
-                _events.tryEmit(
+                _controlEvents.tryEmit(
                     TransportEvent.ErrorOccurred(
                         "Rejected oversized payload (${bytes.size} bytes) exceeding 32 KB limit."
                     )
@@ -158,7 +183,7 @@ class NearbyConnectionsAdapter(
                 return
             }
 
-            _events.tryEmit(
+            _payloadEvents.tryEmit(
                 TransportEvent.BytesReceived(
                     peerId = endpointId,
                     payloadId = payload.id,
@@ -176,15 +201,19 @@ class NearbyConnectionsAdapter(
                 PayloadTransferUpdate.Status.CANCELED -> TransferStatus.CANCELED
                 else -> TransferStatus.FAILURE
             }
-            _events.tryEmit(
-                TransportEvent.PayloadTransferProgress(
-                    peerId = endpointId,
-                    payloadId = update.payloadId,
-                    bytesTransferred = update.bytesTransferred,
-                    totalBytes = update.totalBytes,
-                    status = mappedStatus,
-                )
+            val event = TransportEvent.PayloadTransferProgress(
+                peerId = endpointId,
+                payloadId = update.payloadId,
+                bytesTransferred = update.bytesTransferred,
+                totalBytes = update.totalBytes,
+                status = mappedStatus,
             )
+            // Only terminal failure/cancel updates belong on the control lane.
+            if (mappedStatus == TransferStatus.FAILURE || mappedStatus == TransferStatus.CANCELED) {
+                _controlEvents.tryEmit(event)
+            } else {
+                _payloadEvents.tryEmit(event)
+            }
         }
     }
 
@@ -192,14 +221,18 @@ class NearbyConnectionsAdapter(
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
             if (released.get()) return
             knownEndpointNames[endpointId] = connectionInfo.endpointName
+            val token = activeAttemptTokens.computeIfAbsent(endpointId) {
+                nextAttemptToken.getAndIncrement()
+            }
             // Never auto-accept. Emit authenticationDigits so both users must compare and decide.
-            _events.tryEmit(
+            _controlEvents.tryEmit(
                 TransportEvent.ConnectionInitiated(
                     PendingAuthentication(
                         peerId = endpointId,
                         unverifiedDisplayName = connectionInfo.endpointName,
                         authToken = connectionInfo.authenticationDigits,
                         isIncoming = connectionInfo.isIncomingConnection,
+                        attemptToken = token,
                     )
                 )
             )
@@ -211,31 +244,37 @@ class NearbyConnectionsAdapter(
             val code = result.status.statusCode
             when (code) {
                 ConnectionsStatusCodes.STATUS_OK -> {
-                    _events.tryEmit(
+                    val token = activeAttemptTokens[endpointId]
+                    _controlEvents.tryEmit(
                         TransportEvent.ConnectionEstablished(
-                            ConnectedPeer(
+                            peer = ConnectedPeer(
                                 peerId = endpointId,
                                 unverifiedDisplayName = peerName,
-                            )
+                            ),
+                            attemptToken = token,
                         )
                     )
                 }
                 ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
                     knownEndpointNames.remove(endpointId)
-                    _events.tryEmit(
+                    val token = activeAttemptTokens.remove(endpointId)
+                    _controlEvents.tryEmit(
                         TransportEvent.ConnectionRejected(
                             peerId = endpointId,
                             detail = "Connection was rejected by a device.",
+                            attemptToken = token,
                         )
                     )
                 }
                 else -> {
                     knownEndpointNames.remove(endpointId)
+                    val token = activeAttemptTokens.remove(endpointId)
                     val label = ConnectionsStatusCodes.getStatusCodeString(code)
-                    _events.tryEmit(
+                    _controlEvents.tryEmit(
                         TransportEvent.ConnectionFailed(
                             peerId = endpointId,
                             detail = "Connection failed ($label / code $code).",
+                            attemptToken = token,
                         )
                     )
                 }
@@ -245,10 +284,12 @@ class NearbyConnectionsAdapter(
         override fun onDisconnected(endpointId: String) {
             if (released.get()) return
             knownEndpointNames.remove(endpointId)
-            _events.tryEmit(
+            val token = activeAttemptTokens.remove(endpointId)
+            _controlEvents.tryEmit(
                 TransportEvent.Disconnected(
                     peerId = endpointId,
                     reason = "Peer disconnected or left range.",
+                    attemptToken = token,
                 )
             )
         }
@@ -392,6 +433,7 @@ class NearbyConnectionsAdapter(
         runCatching { connectionsClient.stopDiscovery() }
         runCatching { connectionsClient.stopAllEndpoints() }
         knownEndpointNames.clear()
+        activeAttemptTokens.clear()
     }
 
     private fun <T> releasedFailure(): Result<T> =
@@ -401,5 +443,10 @@ class NearbyConnectionsAdapter(
         addOnSuccessListener { value -> onSuccess(value) }
         addOnFailureListener { exception -> onFailure(exception) }
         addOnCanceledListener { onCanceled() }
+    }
+
+    companion object {
+        private const val CONTROL_EVENT_BUFFER_CAPACITY: Int = 64
+        private const val PAYLOAD_EVENT_BUFFER_CAPACITY: Int = 32
     }
 }

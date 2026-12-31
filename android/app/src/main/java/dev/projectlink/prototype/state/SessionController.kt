@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,7 +27,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure Kotlin, lifecycle-independent temporary Nearby session state snapshot.
@@ -51,6 +55,8 @@ data class SessionState(
     val statusMessage: String = "Ready. No internet or backend is used.",
     val errorMessage: String? = null,
     val sessionLog: List<PrototypeLogEntry> = emptyList(),
+    val pendingCleanupPeerIds: Set<String> = emptySet(),
+    val droppedPayloadCount: Long = 0L,
     val isClosed: Boolean = false,
 )
 
@@ -58,20 +64,36 @@ data class SessionState(
  * Service-ready owner of a single temporary [LocalTransport] session.
  *
  * Concurrency & ownership model:
- * - Single serialized FIFO command/event queue ([commandQueue]) processed by one owner coroutine.
- * - All session state, attempt generations, timeout ownership, PING/PONG correlation, session error
- *   tracking, and shutdown decisions are owned exclusively by that single owner coroutine — no
- *   scattered locks.
- * - Suspending transport calls run on child coroutines under [operationsJob] so they never block
- *   the command queue, always propagate [CancellationException], and post results back to the queue
- *   tagged with immutable attempt/session identity.
- * - Public methods are safe to call from any thread and enqueue work without blocking.
- * - [close] sets [closeRequested] immediately, cancels [operationsJob] (all in-flight calls and
- *   timeouts), and finalizes through the serialized queue so [LocalTransport.release] runs exactly
- *   once and no command, timeout, or late callback can mutate state afterwards.
+ * - Two bounded lanes processed by one owner coroutine:
+ *   1. Control lane ([controlQueue], bounded): commands, timeouts, operation completions, and
+ *      critical lifecycle events (`ConnectionInitiated`, `ConnectionEstablished`,
+ *      `ConnectionRejected`, `ConnectionFailed`, `Disconnected`, `ErrorOccurred`). Always drained
+ *      before payloads.
+ *   2. Payload lane ([payloadQueue], bounded by both count AND total queued bytes): incoming
+ *      `BytesReceived` events only. On overload, the newest payload is dropped without blocking
+ *      control/lifecycle traffic and a single coalesced overload notice is enqueued.
+ * - A dedicated conflated [closeChannel] guarantees [close] wakes the owner immediately even under
+ *   heavy queue saturation.
+ * - All session state, attempt generations, endpoint cleanup quarantine, radio operation
+ *   generations, timeout ownership, PING/PONG correlation, session error tracking, and shutdown
+ *   decisions are confined to the single owner coroutine.
+ *
+ * Event correlation & endpoint reuse policy:
+ * - Each attempt gets a monotonic [ConnectionAttempt.id] and tracks the adapter-assigned
+ *   `transportAttemptToken` when provided.
+ * - Events carrying a mismatched `attemptToken` (or missing a token when the active attempt is
+ *   token-bound) are rejected as stale even if `peerId` matches identically.
+ * - While a reject/timeout/disconnect cleanup for an endpoint is `IN_PROGRESS` or `FAILED`, that
+ *   endpoint is quarantined in [cleaningUpEndpoints] and cannot be reused by a new connect or
+ *   authentication attempt. Cleanup failures remain quarantined and are logged/reported honestly.
+ *
+ * Radio operation sequencing:
+ * - Advertising and discovery each maintain monotonic `opGen`, latest accepted `intent`, and an
+ *   `inFlight` flag so stale starts/stops/session cleanups never overwrite newer user intent and
+ *   never launch duplicate overlapping radio calls.
  *
  * Security & protocol guarantees:
- * - Contains zero Android UI / navigation dependencies.
+ * - Zero Android UI / navigation dependencies.
  * - All trust remains strictly ephemeral in memory; nothing is persisted.
  * - Never auto-accepts connections and never automatically reconnects.
  */
@@ -83,6 +105,8 @@ class SessionController(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val sessionIdGenerator: () -> String = { PingPongProtocol.generateSessionId() },
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val maxQueuedPayloadEvents: Int = DEFAULT_MAX_QUEUED_PAYLOAD_EVENTS,
+    private val maxQueuedPayloadBytes: Long = DEFAULT_MAX_QUEUED_PAYLOAD_BYTES,
 ) {
 
     private enum class AttemptKind {
@@ -90,10 +114,23 @@ class SessionController(
         AUTHENTICATION,
     }
 
+    private enum class CleanupState {
+        IN_PROGRESS,
+        FAILED,
+    }
+
+    private data class EndpointCleanup(
+        val peerId: String,
+        val attemptToken: Long?,
+        val reason: String,
+        val state: CleanupState,
+    )
+
     private data class ConnectionAttempt(
         val id: Long,
         val kind: AttemptKind,
         val peerId: String,
+        val transportAttemptToken: Long? = null,
         val localAccepted: Boolean = false,
     )
 
@@ -108,20 +145,25 @@ class SessionController(
         val sentAtEpochMs: Long,
     )
 
+    private data class QueuedPayload(
+        val peerId: String,
+        val bytes: ByteArray,
+    )
+
     private sealed interface Command {
         data object RefreshAvailability : Command
         data class ReportNonSessionError(val message: String) : Command
         data object ClearError : Command
 
         data object StartAdvertising : Command
-        data class StartAdvertisingFinished(val result: Result<Unit>) : Command
+        data class StartAdvertisingFinished(val opGen: Long, val result: Result<Unit>) : Command
         data object StopAdvertising : Command
-        data object StopAdvertisingFinished : Command
+        data class StopAdvertisingFinished(val opGen: Long) : Command
 
         data object StartDiscovery : Command
-        data class StartDiscoveryFinished(val result: Result<Unit>) : Command
+        data class StartDiscoveryFinished(val opGen: Long, val result: Result<Unit>) : Command
         data object StopDiscovery : Command
-        data object StopDiscoveryFinished : Command
+        data class StopDiscoveryFinished(val opGen: Long) : Command
 
         data class ConnectToPeer(val peer: DiscoveredPeer) : Command
         data class RequestConnectionFinished(val attemptId: Long, val result: Result<Unit>) : Command
@@ -129,6 +171,12 @@ class SessionController(
         data object AcceptPendingAuthentication : Command
         data class AcceptAuthenticationFinished(val attemptId: Long, val result: Result<Unit>) : Command
         data object RejectPendingAuthentication : Command
+
+        data class EndpointCleanupFinished(
+            val cleanupId: Long,
+            val peerId: String,
+            val result: Result<Unit>,
+        ) : Command
 
         data class SendPing(val requestedAtEpochMs: Long) : Command
         data class SendPingFinished(
@@ -147,7 +195,6 @@ class SessionController(
         ) : Command
 
         data object Disconnect : Command
-        data object DisconnectFinished : Command
 
         data class TimeoutExpired(
             val attemptId: Long,
@@ -157,6 +204,7 @@ class SessionController(
         ) : Command
 
         data class TransportEventReceived(val event: TransportEvent) : Command
+        data object PayloadOverloadDetected : Command
         data object Close : Command
     }
 
@@ -172,7 +220,20 @@ class SessionController(
     private val operationsJob = SupervisorJob()
     private val operationsScope = CoroutineScope(operationsJob + dispatcher)
 
-    private val commandQueue = Channel<Command>(capacity = Channel.UNLIMITED)
+    private val controlQueue = Channel<Command>(capacity = CONTROL_QUEUE_CAPACITY)
+    private val payloadQueue = Channel<QueuedPayload>(capacity = maxQueuedPayloadEvents)
+    private val closeChannel = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    private val queuedPayloadCountCounter = AtomicInteger(0)
+    private val queuedPayloadBytesCounter = AtomicLong(0L)
+    private val droppedPayloadCounter = AtomicLong(0L)
+    private val overloadNoticePending = AtomicBoolean(false)
+
+    internal val queuedPayloadCount: Int
+        get() = queuedPayloadCountCounter.get()
+
+    internal val queuedPayloadBytes: Long
+        get() = queuedPayloadBytesCounter.get()
 
     private val _state = MutableStateFlow(
         SessionState(
@@ -190,83 +251,99 @@ class SessionController(
     // Owner-coroutine-confined mutable state (no locks required).
     private var closed: Boolean = false
     private var nextAttemptId: Long = 1L
+    private var nextCleanupId: Long = 1L
     private var activeAttempt: ConnectionAttempt? = null
     private var activeTimeout: AttemptTimeout? = null
     private var activeSessionId: String? = null
+    private var activeTransportAttemptToken: Long? = null
     private var nextPingSequence: Long = 1L
     private val pendingPings = mutableMapOf<Long, PendingPing>()
     private var activeSessionErrorMessage: String? = null
 
+    private val cleaningUpEndpoints = mutableMapOf<String, EndpointCleanup>()
+    private val cleanupIdsByPeer = mutableMapOf<String, Long>()
+
+    private var advertisingOpGen: Long = 0L
+    private var advertisingIntent: Boolean = false
+    private var advertisingInFlight: Boolean = false
+
+    private var discoveryOpGen: Long = 0L
+    private var discoveryIntent: Boolean = false
+    private var discoveryInFlight: Boolean = false
+
     init {
         ownerScope.launch {
-            processCommands()
+            processLoop()
         }
         eventsScope.launch {
             transport.events.collect { event ->
-                if (!closeRequested.get()) {
-                    enqueue(Command.TransportEventReceived(event))
+                if (closeRequested.get()) return@collect
+                when (event) {
+                    is TransportEvent.BytesReceived -> {
+                        enqueuePayload(event.peerId, event.bytes)
+                    }
+                    is TransportEvent.PayloadTransferProgress -> {
+                        if (event.status == TransferStatus.FAILURE || event.status == TransferStatus.CANCELED) {
+                            enqueueControl(Command.TransportEventReceived(event))
+                        }
+                    }
+                    is TransportEvent.PeerFound,
+                    is TransportEvent.PeerLost,
+                    -> {
+                        controlQueue.trySend(Command.TransportEventReceived(event))
+                    }
+                    // Critical connection lifecycle events must never be dropped silently.
+                    is TransportEvent.ConnectionInitiated,
+                    is TransportEvent.ConnectionEstablished,
+                    is TransportEvent.ConnectionRejected,
+                    is TransportEvent.ConnectionFailed,
+                    is TransportEvent.Disconnected,
+                    is TransportEvent.ErrorOccurred,
+                    -> {
+                        if (!closeRequested.get()) {
+                            controlQueue.send(Command.TransportEventReceived(event))
+                        }
+                    }
                 }
             }
         }
     }
 
-    fun refreshAvailability() {
-        enqueue(Command.RefreshAvailability)
-    }
+    fun refreshAvailability() = enqueueControl(Command.RefreshAvailability)
 
     /**
      * Records an unrelated (non-session) error message so a subsequent session disconnect does not
      * silently clear it (e.g., missing runtime permissions or service availability issues).
      */
-    fun reportNonSessionError(message: String) {
-        enqueue(Command.ReportNonSessionError(message))
-    }
+    fun reportNonSessionError(message: String) = enqueueControl(Command.ReportNonSessionError(message))
 
-    fun clearError() {
-        enqueue(Command.ClearError)
-    }
+    fun clearError() = enqueueControl(Command.ClearError)
 
-    fun startAdvertising() {
-        enqueue(Command.StartAdvertising)
-    }
+    fun startAdvertising() = enqueueControl(Command.StartAdvertising)
 
-    fun stopAdvertising() {
-        enqueue(Command.StopAdvertising)
-    }
+    fun stopAdvertising() = enqueueControl(Command.StopAdvertising)
 
-    fun startDiscovery() {
-        enqueue(Command.StartDiscovery)
-    }
+    fun startDiscovery() = enqueueControl(Command.StartDiscovery)
 
-    fun stopDiscovery() {
-        enqueue(Command.StopDiscovery)
-    }
+    fun stopDiscovery() = enqueueControl(Command.StopDiscovery)
 
-    fun connectToPeer(peer: DiscoveredPeer) {
-        enqueue(Command.ConnectToPeer(peer))
-    }
+    fun connectToPeer(peer: DiscoveredPeer) = enqueueControl(Command.ConnectToPeer(peer))
 
-    fun acceptPendingAuthentication() {
-        enqueue(Command.AcceptPendingAuthentication)
-    }
+    fun acceptPendingAuthentication() = enqueueControl(Command.AcceptPendingAuthentication)
 
-    fun rejectPendingAuthentication() {
-        enqueue(Command.RejectPendingAuthentication)
-    }
+    fun rejectPendingAuthentication() = enqueueControl(Command.RejectPendingAuthentication)
 
     fun sendPing() {
         if (closeRequested.get()) return
         // Capture timestamp at request time so queued rapid PINGs keep distinct send timestamps.
-        enqueue(Command.SendPing(requestedAtEpochMs = clockMs()))
+        enqueueControl(Command.SendPing(requestedAtEpochMs = clockMs()))
     }
 
     /**
      * Explicitly terminates the active/pending temporary session while keeping the controller open
      * for future user-initiated actions. Never triggers automatic reconnection.
      */
-    fun disconnect() {
-        enqueue(Command.Disconnect)
-    }
+    fun disconnect() = enqueueControl(Command.Disconnect)
 
     /**
      * Permanently shuts down this controller, cancels all in-flight operations and timeouts, stops
@@ -278,27 +355,106 @@ class SessionController(
     fun close() {
         if (!closeRequested.compareAndSet(false, true)) return
         operationsJob.cancel()
-        if (commandQueue.trySend(Command.Close).isFailure) {
+        closeChannel.trySend(Unit)
+        controlQueue.trySend(Command.Close)
+        if (!ownerJob.isActive) {
             finalizeClose()
         }
     }
 
-    private fun enqueue(command: Command) {
+    private fun enqueueControl(command: Command) {
         if (closeRequested.get() && command !is Command.Close) return
-        commandQueue.trySend(command)
+        controlQueue.trySend(command)
     }
 
-    private suspend fun processCommands() {
+    private fun enqueuePayload(peerId: String, bytes: ByteArray) {
+        if (closeRequested.get()) return
+        val size = bytes.size.toLong()
+        while (true) {
+            val currentCount = queuedPayloadCountCounter.get()
+            val currentBytes = queuedPayloadBytesCounter.get()
+            if (currentCount >= maxQueuedPayloadEvents || currentBytes + size > maxQueuedPayloadBytes) {
+                recordDroppedPayload()
+                return
+            }
+            if (queuedPayloadCountCounter.compareAndSet(currentCount, currentCount + 1)) {
+                val newBytes = queuedPayloadBytesCounter.addAndGet(size)
+                if (newBytes > maxQueuedPayloadBytes) {
+                    queuedPayloadBytesCounter.addAndGet(-size)
+                    queuedPayloadCountCounter.decrementAndGet()
+                    recordDroppedPayload()
+                    return
+                }
+                val sent = payloadQueue.trySend(QueuedPayload(peerId = peerId, bytes = bytes))
+                if (sent.isFailure) {
+                    queuedPayloadBytesCounter.addAndGet(-size)
+                    queuedPayloadCountCounter.decrementAndGet()
+                    recordDroppedPayload()
+                }
+                return
+            }
+        }
+    }
+
+    private fun recordDroppedPayload() {
+        droppedPayloadCounter.incrementAndGet()
+        if (overloadNoticePending.compareAndSet(false, true)) {
+            controlQueue.trySend(Command.PayloadOverloadDetected)
+        }
+    }
+
+    private fun releasePayloadAccounting(payload: QueuedPayload) {
+        queuedPayloadCountCounter.decrementAndGet()
+        queuedPayloadBytesCounter.addAndGet(-payload.bytes.size.toLong())
+    }
+
+    private suspend fun processLoop() {
         try {
-            for (command in commandQueue) {
-                if (command is Command.Close) {
+            while (!closed) {
+                if (closeRequested.get()) {
                     finalizeClose()
                     return
                 }
-                if (closed || closeRequested.get()) {
+
+                // Strictly prioritize control/lifecycle traffic over queued payloads.
+                val nextControl = controlQueue.tryReceive().getOrNull()
+                if (nextControl != null) {
+                    if (nextControl is Command.Close || closeRequested.get()) {
+                        finalizeClose()
+                        return
+                    }
+                    handleCommand(nextControl)
                     continue
                 }
-                handleCommand(command)
+
+                val nextPayload = payloadQueue.tryReceive().getOrNull()
+                if (nextPayload != null) {
+                    releasePayloadAccounting(nextPayload)
+                    if (!closeRequested.get()) {
+                        handleIncomingBytes(nextPayload.peerId, nextPayload.bytes)
+                    }
+                    continue
+                }
+
+                // Wait for whichever lane becomes ready first.
+                select<Unit> {
+                    closeChannel.onReceiveCatching { }
+                    controlQueue.onReceiveCatching { result ->
+                        val command = result.getOrNull() ?: return@onReceiveCatching
+                        if (command is Command.Close || closeRequested.get()) {
+                            finalizeClose()
+                        } else {
+                            handleCommand(command)
+                        }
+                    }
+                    payloadQueue.onReceiveCatching { result ->
+                        val payload = result.getOrNull() ?: return@onReceiveCatching
+                        releasePayloadAccounting(payload)
+                        if (!closeRequested.get()) {
+                            handleIncomingBytes(payload.peerId, payload.bytes)
+                        }
+                    }
+                }
             }
         } finally {
             if (closeRequested.get() && !closed) {
@@ -340,190 +496,41 @@ class SessionController(
                 }
             }
 
-            Command.StartAdvertising -> {
-                val availability = safeCheckAvailability()
-                if (availability is TransportAvailability.Unavailable) {
-                    _state.update { current ->
-                        activeSessionErrorMessage = null
-                        current.copy(
-                            availability = availability,
-                            errorMessage = "${availability.reason} ${availability.resolutionHint}",
-                            statusMessage = "Advertising unavailable.",
-                        )
-                    }
-                    return
-                }
-                _state.update { current ->
-                    activeSessionErrorMessage = null
-                    current.copy(errorMessage = null, statusMessage = "Starting advertising...")
-                }
-                launchTransportCall {
-                    val result = runTransportCatching {
-                        transport.startAdvertising(localDisplayName, serviceId)
-                    }.fold(
-                        onSuccess = { it },
-                        onFailure = { Result.failure(it) },
-                    )
-                    if (!closeRequested.get()) {
-                        enqueue(Command.StartAdvertisingFinished(result))
-                    }
-                }
-            }
+            Command.StartAdvertising -> requestStartAdvertising()
+            is Command.StartAdvertisingFinished -> onStartAdvertisingFinished(command.opGen, command.result)
+            Command.StopAdvertising -> requestStopAdvertising(logStopped = true)
+            is Command.StopAdvertisingFinished -> onStopAdvertisingFinished(command.opGen)
 
-            is Command.StartAdvertisingFinished -> {
-                command.result.fold(
-                    onSuccess = {
-                        _state.update { current ->
-                            activeSessionErrorMessage = null
-                            appendLog(
-                                current.copy(
-                                    isAdvertising = true,
-                                    statusMessage = "Advertising as $localDisplayName. Waiting for a nearby phone...",
-                                    errorMessage = null,
-                                ),
-                                "Started advertising as $localDisplayName.",
-                            )
-                        }
-                    },
-                    onFailure = { error ->
-                        _state.update { current ->
-                            activeSessionErrorMessage = null
-                            appendLog(
-                                current.copy(
-                                    isAdvertising = false,
-                                    statusMessage = "Advertising failed.",
-                                    errorMessage = error.message ?: "Could not start advertising.",
-                                ),
-                                "Advertising failed: ${error.message ?: "unknown"}",
-                                isError = true,
-                            )
-                        }
-                    },
-                )
-            }
-
-            Command.StopAdvertising -> {
-                launchTransportCall {
-                    runTransportUnit { transport.stopAdvertising() }
-                    if (!closeRequested.get()) {
-                        enqueue(Command.StopAdvertisingFinished)
-                    }
-                }
-            }
-
-            Command.StopAdvertisingFinished -> {
-                _state.update { current ->
-                    appendLog(
-                        current.copy(
-                            isAdvertising = false,
-                            statusMessage = "Advertising stopped.",
-                        ),
-                        "Stopped advertising.",
-                    )
-                }
-            }
-
-            Command.StartDiscovery -> {
-                val availability = safeCheckAvailability()
-                if (availability is TransportAvailability.Unavailable) {
-                    _state.update { current ->
-                        activeSessionErrorMessage = null
-                        current.copy(
-                            availability = availability,
-                            errorMessage = "${availability.reason} ${availability.resolutionHint}",
-                            statusMessage = "Discovery unavailable.",
-                        )
-                    }
-                    return
-                }
-                _state.update { current ->
-                    activeSessionErrorMessage = null
-                    current.copy(
-                        errorMessage = null,
-                        statusMessage = "Starting nearby discovery...",
-                    )
-                }
-                launchTransportCall {
-                    val result = runTransportCatching {
-                        transport.startDiscovery(serviceId)
-                    }.fold(
-                        onSuccess = { it },
-                        onFailure = { Result.failure(it) },
-                    )
-                    if (!closeRequested.get()) {
-                        enqueue(Command.StartDiscoveryFinished(result))
-                    }
-                }
-            }
-
-            is Command.StartDiscoveryFinished -> {
-                command.result.fold(
-                    onSuccess = {
-                        _state.update { current ->
-                            activeSessionErrorMessage = null
-                            appendLog(
-                                current.copy(
-                                    isDiscovering = true,
-                                    discoveredPeers = emptyList(),
-                                    statusMessage = "Scanning for nearby Project LINK prototypes...",
-                                    errorMessage = null,
-                                ),
-                                "Started discovery.",
-                            )
-                        }
-                    },
-                    onFailure = { error ->
-                        _state.update { current ->
-                            activeSessionErrorMessage = null
-                            appendLog(
-                                current.copy(
-                                    isDiscovering = false,
-                                    statusMessage = "Discovery failed.",
-                                    errorMessage = error.message ?: "Could not start discovery.",
-                                ),
-                                "Discovery failed: ${error.message ?: "unknown"}",
-                                isError = true,
-                            )
-                        }
-                    },
-                )
-            }
-
-            Command.StopDiscovery -> {
-                // Cancel only an outgoing discovery-initiated request timeout; never cancel an
-                // active authentication timeout.
-                val outgoingAttempt = activeAttempt?.takeIf { it.kind == AttemptKind.OUTGOING_REQUEST }
-                if (outgoingAttempt != null) {
-                    cancelTimeoutForAttempt(outgoingAttempt.id)
-                    activeAttempt = null
-                }
-                _state.update { current ->
-                    appendLog(
-                        current.copy(
-                            isDiscovering = false,
-                            requestingPeerId = if (outgoingAttempt != null) null else current.requestingPeerId,
-                            discoveredPeers = emptyList(),
-                            statusMessage = "Discovery stopped.",
-                        ),
-                        "Stopped discovery.",
-                    )
-                }
-                launchTransportCall {
-                    runTransportUnit { transport.stopDiscovery() }
-                    if (!closeRequested.get()) {
-                        enqueue(Command.StopDiscoveryFinished)
-                    }
-                }
-            }
-
-            Command.StopDiscoveryFinished -> {
-                // State already updated on StopDiscovery to keep timeout ownership deterministic.
-            }
+            Command.StartDiscovery -> requestStartDiscovery()
+            is Command.StartDiscoveryFinished -> onStartDiscoveryFinished(command.opGen, command.result)
+            Command.StopDiscovery -> requestStopDiscovery(cancelOutgoingRequest = true)
+            is Command.StopDiscoveryFinished -> onStopDiscoveryFinished(command.opGen)
 
             is Command.ConnectToPeer -> {
                 if (activeAttempt != null || _state.value.connectedPeer != null) {
                     return
                 }
+                val cleanup = cleaningUpEndpoints[command.peer.id]
+                if (cleanup != null) {
+                    val message = if (cleanup.state == CleanupState.FAILED) {
+                        "Endpoint cleanup failed earlier; refusing unsafe reuse."
+                    } else {
+                        "Previous cleanup for this device is still in progress. Please wait."
+                    }
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(
+                                statusMessage = message,
+                                errorMessage = message,
+                            ),
+                            "Blocked connect to quarantined endpoint (${cleanup.state}).",
+                            isError = true,
+                        )
+                    }
+                    return
+                }
+
                 val attempt = ConnectionAttempt(
                     id = nextAttemptId++,
                     kind = AttemptKind.OUTGOING_REQUEST,
@@ -551,7 +558,7 @@ class SessionController(
                         onFailure = { Result.failure(it) },
                     )
                     if (!closeRequested.get()) {
-                        enqueue(Command.RequestConnectionFinished(attempt.id, result))
+                        enqueueControl(Command.RequestConnectionFinished(attempt.id, result))
                     }
                 }
             }
@@ -615,7 +622,7 @@ class SessionController(
                         onFailure = { Result.failure(it) },
                     )
                     if (!closeRequested.get()) {
-                        enqueue(Command.AcceptAuthenticationFinished(acceptedAttempt.id, result))
+                        enqueueControl(Command.AcceptAuthenticationFinished(acceptedAttempt.id, result))
                     }
                 }
             }
@@ -651,10 +658,14 @@ class SessionController(
                 val pending = _state.value.pendingAuthentication ?: return
                 if (pending.peerId != attempt.peerId) return
 
-                // Clear local attempt state immediately so a late rejectConnection result can never
-                // cancel or clear a subsequent attempt reusing the same peer ID.
+                // Clear local attempt and quarantine endpoint BEFORE suspending on rejectConnection.
                 cancelTimeoutForAttempt(attempt.id)
                 activeAttempt = null
+                val cleanupId = beginEndpointCleanup(
+                    peerId = attempt.peerId,
+                    attemptToken = attempt.transportAttemptToken,
+                    reason = "local rejection",
+                )
                 _state.update { current ->
                     activeSessionErrorMessage = null
                     appendLog(
@@ -662,6 +673,7 @@ class SessionController(
                             pendingAuthentication = null,
                             localAcceptedAuth = false,
                             requestingPeerId = null,
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
                             statusMessage = "Connection rejected locally.",
                             errorMessage = null,
                         ),
@@ -670,8 +682,48 @@ class SessionController(
                 }
 
                 launchTransportCall {
-                    runTransportCatching { transport.rejectConnection(attempt.peerId) }
+                    val result = runTransportCatching { transport.rejectConnection(attempt.peerId) }
+                        .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                    if (!closeRequested.get()) {
+                        enqueueControl(Command.EndpointCleanupFinished(cleanupId, attempt.peerId, result))
+                    }
                 }
+            }
+
+            is Command.EndpointCleanupFinished -> {
+                val currentCleanupId = cleanupIdsByPeer[command.peerId]
+                if (currentCleanupId != command.cleanupId) {
+                    return
+                }
+                val existing = cleaningUpEndpoints[command.peerId] ?: return
+                command.result.fold(
+                    onSuccess = {
+                        cleaningUpEndpoints.remove(command.peerId)
+                        cleanupIdsByPeer.remove(command.peerId)
+                        _state.update { current ->
+                            appendLog(
+                                current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                "Endpoint cleanup completed (${existing.reason}).",
+                            )
+                        }
+                    },
+                    onFailure = { error ->
+                        // Keep endpoint quarantined on failure so we never falsely claim it is ready for reuse.
+                        cleaningUpEndpoints[command.peerId] = existing.copy(state = CleanupState.FAILED)
+                        val message = "Endpoint cleanup failed (${existing.reason}): ${error.message ?: "unknown"}."
+                        _state.update { current ->
+                            activeSessionErrorMessage = null
+                            appendLog(
+                                current.copy(
+                                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                    errorMessage = current.errorMessage ?: message,
+                                ),
+                                message,
+                                isError = true,
+                            )
+                        }
+                    },
+                )
             }
 
             is Command.SendPing -> {
@@ -709,7 +761,7 @@ class SessionController(
                         onFailure = { Result.failure(it) },
                     )
                     if (!closeRequested.get()) {
-                        enqueue(
+                        enqueueControl(
                             Command.SendPingFinished(
                                 sessionId = currentSession,
                                 peerId = peer.peerId,
@@ -794,9 +846,15 @@ class SessionController(
 
             Command.Disconnect -> {
                 val peerId = _state.value.connectedPeer?.peerId ?: activeAttempt?.peerId
+                val token = activeTransportAttemptToken ?: activeAttempt?.transportAttemptToken
                 cancelAnyTimeout()
                 activeAttempt = null
                 clearPingSession()
+                val cleanupId = if (peerId != null) {
+                    beginEndpointCleanup(peerId = peerId, attemptToken = token, reason = "disconnect")
+                } else {
+                    null
+                }
                 _state.update { current ->
                     activeSessionErrorMessage = null
                     appendLog(
@@ -808,24 +866,21 @@ class SessionController(
                             lastPingSequence = 0L,
                             lastPongSequence = null,
                             lastPongRoundTripMs = null,
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
                             statusMessage = "Disconnected. Temporary session cleared.",
                             errorMessage = null,
                         ),
                         "Disconnected from temporary session.",
                     )
                 }
-                if (peerId != null) {
+                if (peerId != null && cleanupId != null) {
                     launchTransportCall {
-                        runTransportUnit { transport.disconnectFromPeer(peerId) }
+                        val result = runTransportCatching { transport.disconnectFromPeer(peerId) }
                         if (!closeRequested.get()) {
-                            enqueue(Command.DisconnectFinished)
+                            enqueueControl(Command.EndpointCleanupFinished(cleanupId, peerId, result))
                         }
                     }
                 }
-            }
-
-            Command.DisconnectFinished -> {
-                // Local state already cleared synchronously inside owner processing.
             }
 
             is Command.TimeoutExpired -> {
@@ -836,11 +891,14 @@ class SessionController(
                 if (activeTimeout?.attemptId != command.attemptId) {
                     return
                 }
-                // Clear attempt and write timeout state BEFORE suspending on transport cleanup so
-                // a new connection event arriving while rejectConnection/disconnectFromPeer is
-                // suspended can never be overwritten by this expired timeout.
+                // Clear attempt, quarantine endpoint, and record timeout BEFORE suspending cleanup.
                 activeTimeout = null
                 activeAttempt = null
+                val cleanupId = beginEndpointCleanup(
+                    peerId = command.peerId,
+                    attemptToken = currentAttempt.transportAttemptToken,
+                    reason = "timeout",
+                )
                 _state.update { current ->
                     activeSessionErrorMessage = null
                     appendLog(
@@ -848,6 +906,7 @@ class SessionController(
                             requestingPeerId = null,
                             pendingAuthentication = null,
                             localAcceptedAuth = false,
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
                             statusMessage = command.message,
                             errorMessage = command.message,
                         ),
@@ -857,10 +916,14 @@ class SessionController(
                 }
 
                 launchTransportCall {
-                    if (command.kind == AttemptKind.AUTHENTICATION) {
+                    val result = if (command.kind == AttemptKind.AUTHENTICATION) {
                         runTransportCatching { transport.rejectConnection(command.peerId) }
+                            .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
                     } else {
-                        runTransportUnit { transport.disconnectFromPeer(command.peerId) }
+                        runTransportCatching { transport.disconnectFromPeer(command.peerId) }
+                    }
+                    if (!closeRequested.get()) {
+                        enqueueControl(Command.EndpointCleanupFinished(cleanupId, command.peerId, result))
                     }
                 }
             }
@@ -869,10 +932,334 @@ class SessionController(
                 handleTransportEvent(command.event)
             }
 
+            Command.PayloadOverloadDetected -> {
+                overloadNoticePending.set(false)
+                val totalDropped = droppedPayloadCounter.get()
+                val errMsg = "Receive queue overloaded; dropped incoming payload(s) (total dropped: $totalDropped)."
+                _state.update { current ->
+                    activeSessionErrorMessage = errMsg
+                    appendLog(
+                        current.copy(
+                            droppedPayloadCount = totalDropped,
+                            errorMessage = errMsg,
+                        ),
+                        errMsg,
+                        isError = true,
+                    )
+                }
+            }
+
             Command.Close -> {
                 finalizeClose()
             }
         }
+    }
+
+    private fun requestStartAdvertising() {
+        val availability = safeCheckAvailability()
+        if (availability is TransportAvailability.Unavailable) {
+            _state.update { current ->
+                activeSessionErrorMessage = null
+                current.copy(
+                    availability = availability,
+                    errorMessage = "${availability.reason} ${availability.resolutionHint}",
+                    statusMessage = "Advertising unavailable.",
+                )
+            }
+            return
+        }
+        advertisingIntent = true
+        val gen = ++advertisingOpGen
+        if (advertisingInFlight) {
+            _state.update { current ->
+                current.copy(statusMessage = "Starting advertising...")
+            }
+            return
+        }
+        launchStartAdvertising(gen)
+    }
+
+    private fun launchStartAdvertising(gen: Long) {
+        advertisingInFlight = true
+        _state.update { current ->
+            activeSessionErrorMessage = null
+            current.copy(errorMessage = null, statusMessage = "Starting advertising...")
+        }
+        launchTransportCall {
+            val result = runTransportCatching {
+                transport.startAdvertising(localDisplayName, serviceId)
+            }.fold(
+                onSuccess = { it },
+                onFailure = { Result.failure(it) },
+            )
+            if (!closeRequested.get()) {
+                enqueueControl(Command.StartAdvertisingFinished(gen, result))
+            }
+        }
+    }
+
+    private fun onStartAdvertisingFinished(gen: Long, result: Result<Unit>) {
+        advertisingInFlight = false
+        if (gen != advertisingOpGen) {
+            when {
+                !advertisingIntent && result.isSuccess -> launchStopAdvertising(advertisingOpGen)
+                advertisingIntent && result.isFailure -> launchStartAdvertising(advertisingOpGen)
+                advertisingIntent && result.isSuccess -> {
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(
+                                isAdvertising = true,
+                                statusMessage = "Advertising as $localDisplayName. Waiting for a nearby phone...",
+                                errorMessage = null,
+                            ),
+                            "Started advertising as $localDisplayName.",
+                        )
+                    }
+                }
+            }
+            return
+        }
+        if (!advertisingIntent) {
+            if (result.isSuccess) {
+                launchStopAdvertising(advertisingOpGen)
+            }
+            return
+        }
+        result.fold(
+            onSuccess = {
+                _state.update { current ->
+                    activeSessionErrorMessage = null
+                    appendLog(
+                        current.copy(
+                            isAdvertising = true,
+                            statusMessage = "Advertising as $localDisplayName. Waiting for a nearby phone...",
+                            errorMessage = null,
+                        ),
+                        "Started advertising as $localDisplayName.",
+                    )
+                }
+            },
+            onFailure = { error ->
+                advertisingIntent = false
+                _state.update { current ->
+                    activeSessionErrorMessage = null
+                    appendLog(
+                        current.copy(
+                            isAdvertising = false,
+                            statusMessage = "Advertising failed.",
+                            errorMessage = error.message ?: "Could not start advertising.",
+                        ),
+                        "Advertising failed: ${error.message ?: "unknown"}",
+                        isError = true,
+                    )
+                }
+            },
+        )
+    }
+
+    private fun requestStopAdvertising(logStopped: Boolean) {
+        advertisingIntent = false
+        val gen = ++advertisingOpGen
+        _state.update { current ->
+            val updated = current.copy(
+                isAdvertising = false,
+                statusMessage = if (logStopped) "Advertising stopped." else current.statusMessage,
+            )
+            if (logStopped) appendLog(updated, "Stopped advertising.") else updated
+        }
+        if (advertisingInFlight) {
+            return
+        }
+        launchStopAdvertising(gen)
+    }
+
+    private fun launchStopAdvertising(gen: Long) {
+        advertisingInFlight = true
+        launchTransportCall {
+            runTransportUnit { transport.stopAdvertising() }
+            if (!closeRequested.get()) {
+                enqueueControl(Command.StopAdvertisingFinished(gen))
+            }
+        }
+    }
+
+    private fun onStopAdvertisingFinished(gen: Long) {
+        advertisingInFlight = false
+        if (gen != advertisingOpGen && advertisingIntent) {
+            // A newer start arrived while this stop was in flight; fulfill latest accepted user intent.
+            launchStartAdvertising(advertisingOpGen)
+        }
+    }
+
+    private fun requestStartDiscovery() {
+        val availability = safeCheckAvailability()
+        if (availability is TransportAvailability.Unavailable) {
+            _state.update { current ->
+                activeSessionErrorMessage = null
+                current.copy(
+                    availability = availability,
+                    errorMessage = "${availability.reason} ${availability.resolutionHint}",
+                    statusMessage = "Discovery unavailable.",
+                )
+            }
+            return
+        }
+        discoveryIntent = true
+        val gen = ++discoveryOpGen
+        if (discoveryInFlight) {
+            _state.update { current ->
+                current.copy(statusMessage = "Starting nearby discovery...")
+            }
+            return
+        }
+        launchStartDiscovery(gen)
+    }
+
+    private fun launchStartDiscovery(gen: Long) {
+        discoveryInFlight = true
+        _state.update { current ->
+            activeSessionErrorMessage = null
+            current.copy(
+                errorMessage = null,
+                statusMessage = "Starting nearby discovery...",
+            )
+        }
+        launchTransportCall {
+            val result = runTransportCatching {
+                transport.startDiscovery(serviceId)
+            }.fold(
+                onSuccess = { it },
+                onFailure = { Result.failure(it) },
+            )
+            if (!closeRequested.get()) {
+                enqueueControl(Command.StartDiscoveryFinished(gen, result))
+            }
+        }
+    }
+
+    private fun onStartDiscoveryFinished(gen: Long, result: Result<Unit>) {
+        discoveryInFlight = false
+        if (gen != discoveryOpGen) {
+            when {
+                !discoveryIntent && result.isSuccess -> launchStopDiscovery(discoveryOpGen)
+                discoveryIntent && result.isFailure -> launchStartDiscovery(discoveryOpGen)
+                discoveryIntent && result.isSuccess -> {
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(
+                                isDiscovering = true,
+                                discoveredPeers = emptyList(),
+                                statusMessage = "Scanning for nearby Project LINK prototypes...",
+                                errorMessage = null,
+                            ),
+                            "Started discovery.",
+                        )
+                    }
+                }
+            }
+            return
+        }
+        if (!discoveryIntent) {
+            if (result.isSuccess) {
+                launchStopDiscovery(discoveryOpGen)
+            }
+            return
+        }
+        result.fold(
+            onSuccess = {
+                _state.update { current ->
+                    activeSessionErrorMessage = null
+                    appendLog(
+                        current.copy(
+                            isDiscovering = true,
+                            discoveredPeers = emptyList(),
+                            statusMessage = "Scanning for nearby Project LINK prototypes...",
+                            errorMessage = null,
+                        ),
+                        "Started discovery.",
+                    )
+                }
+            },
+            onFailure = { error ->
+                discoveryIntent = false
+                _state.update { current ->
+                    activeSessionErrorMessage = null
+                    appendLog(
+                        current.copy(
+                            isDiscovering = false,
+                            statusMessage = "Discovery failed.",
+                            errorMessage = error.message ?: "Could not start discovery.",
+                        ),
+                        "Discovery failed: ${error.message ?: "unknown"}",
+                        isError = true,
+                    )
+                }
+            },
+        )
+    }
+
+    private fun requestStopDiscovery(cancelOutgoingRequest: Boolean, logStopped: Boolean = true) {
+        discoveryIntent = false
+        val gen = ++discoveryOpGen
+        // Cancel only an outgoing discovery-initiated request timeout; never cancel an
+        // active authentication timeout.
+        val outgoingAttempt = if (cancelOutgoingRequest) {
+            activeAttempt?.takeIf { it.kind == AttemptKind.OUTGOING_REQUEST }
+        } else {
+            null
+        }
+        if (outgoingAttempt != null) {
+            cancelTimeoutForAttempt(outgoingAttempt.id)
+            activeAttempt = null
+        }
+        _state.update { current ->
+            val updated = current.copy(
+                isDiscovering = false,
+                requestingPeerId = if (outgoingAttempt != null) null else current.requestingPeerId,
+                discoveredPeers = emptyList(),
+                statusMessage = if (logStopped) "Discovery stopped." else current.statusMessage,
+            )
+            if (logStopped) appendLog(updated, "Stopped discovery.") else updated
+        }
+        if (discoveryInFlight) {
+            return
+        }
+        launchStopDiscovery(gen)
+    }
+
+    private fun launchStopDiscovery(gen: Long) {
+        discoveryInFlight = true
+        launchTransportCall {
+            runTransportUnit { transport.stopDiscovery() }
+            if (!closeRequested.get()) {
+                enqueueControl(Command.StopDiscoveryFinished(gen))
+            }
+        }
+    }
+
+    private fun onStopDiscoveryFinished(gen: Long) {
+        discoveryInFlight = false
+        if (gen != discoveryOpGen && discoveryIntent) {
+            launchStartDiscovery(discoveryOpGen)
+        }
+    }
+
+    private fun beginEndpointCleanup(
+        peerId: String,
+        attemptToken: Long?,
+        reason: String,
+    ): Long {
+        val cleanupId = nextCleanupId++
+        cleanupIdsByPeer[peerId] = cleanupId
+        cleaningUpEndpoints[peerId] = EndpointCleanup(
+            peerId = peerId,
+            attemptToken = attemptToken,
+            reason = reason,
+            state = CleanupState.IN_PROGRESS,
+        )
+        return cleanupId
     }
 
     private fun handleTransportEvent(event: TransportEvent) {
@@ -920,10 +1307,24 @@ class SessionController(
             }
 
             is TransportEvent.ConnectionInitiated -> {
+                val auth = event.authentication
+                val cleanup = cleaningUpEndpoints[auth.peerId]
+                if (cleanup != null) {
+                    // Quarantine: do not enter authentication or overlap a second reject call while
+                    // previous cleanup for this exact endpoint is unresolved.
+                    _state.update { state ->
+                        appendLog(
+                            state,
+                            "Ignored connection initiation for quarantined endpoint (cleanup ${cleanup.state.name.lowercase()}).",
+                        )
+                    }
+                    return
+                }
+
                 // Never clobber an active session or an existing pending confirmation.
                 if (_state.value.connectedPeer != null) {
                     launchTransportCall {
-                        runTransportCatching { transport.rejectConnection(event.authentication.peerId) }
+                        runTransportCatching { transport.rejectConnection(auth.peerId) }
                     }
                     _state.update { state ->
                         appendLog(state, "Ignored connection request while already connected.")
@@ -933,14 +1334,18 @@ class SessionController(
 
                 val existingAttempt = activeAttempt
                 if (existingAttempt?.kind == AttemptKind.AUTHENTICATION) {
-                    if (existingAttempt.peerId == event.authentication.peerId) {
+                    if (existingAttempt.peerId == auth.peerId &&
+                        tokensMatch(existingAttempt.transportAttemptToken, auth.attemptToken)
+                    ) {
                         _state.update { state ->
                             appendLog(state, "Ignored duplicate connection initiation callback.")
                         }
                         return
                     }
-                    launchTransportCall {
-                        runTransportCatching { transport.rejectConnection(event.authentication.peerId) }
+                    if (existingAttempt.peerId != auth.peerId) {
+                        launchTransportCall {
+                            runTransportCatching { transport.rejectConnection(auth.peerId) }
+                        }
                     }
                     _state.update { state ->
                         appendLog(
@@ -952,10 +1357,10 @@ class SessionController(
                 }
 
                 if (existingAttempt?.kind == AttemptKind.OUTGOING_REQUEST &&
-                    existingAttempt.peerId != event.authentication.peerId
+                    existingAttempt.peerId != auth.peerId
                 ) {
                     launchTransportCall {
-                        runTransportCatching { transport.rejectConnection(event.authentication.peerId) }
+                        runTransportCatching { transport.rejectConnection(auth.peerId) }
                     }
                     _state.update { state ->
                         appendLog(
@@ -974,7 +1379,8 @@ class SessionController(
                 val authAttempt = ConnectionAttempt(
                     id = nextAttemptId++,
                     kind = AttemptKind.AUTHENTICATION,
-                    peerId = event.authentication.peerId,
+                    peerId = auth.peerId,
+                    transportAttemptToken = auth.attemptToken,
                     localAccepted = false,
                 )
                 activeAttempt = authAttempt
@@ -987,12 +1393,12 @@ class SessionController(
                     appendLog(
                         state.copy(
                             requestingPeerId = null,
-                            pendingAuthentication = event.authentication,
+                            pendingAuthentication = auth,
                             localAcceptedAuth = false,
                             statusMessage = "Compare the digits on both phones, then Accept or Reject.",
                             errorMessage = null,
                         ),
-                        "Connection initiated (${event.authentication.unverifiedDisplayName}, unverified). Digits: ${event.authentication.authToken}.",
+                        "Connection initiated (${auth.unverifiedDisplayName}, unverified). Digits: ${auth.authToken}.",
                     )
                 }
             }
@@ -1004,9 +1410,13 @@ class SessionController(
                         attempt != null &&
                         attempt.kind == AttemptKind.AUTHENTICATION &&
                         attempt.peerId == event.peer.peerId &&
-                        attempt.localAccepted
+                        attempt.localAccepted &&
+                        attemptTokenMatchesForAuth(attempt.transportAttemptToken, event.attemptToken)
                 if (!matchesAcceptedPending) {
-                    if (_state.value.connectedPeer?.peerId != event.peer.peerId) {
+                    val peerInUse = _state.value.connectedPeer?.peerId == event.peer.peerId ||
+                        activeAttempt?.peerId == event.peer.peerId ||
+                        cleaningUpEndpoints.containsKey(event.peer.peerId)
+                    if (!peerInUse) {
                         launchTransportCall {
                             runTransportUnit { transport.disconnectFromPeer(event.peer.peerId) }
                         }
@@ -1018,13 +1428,13 @@ class SessionController(
                 }
 
                 cancelTimeoutForAttempt(attempt!!.id)
+                activeTransportAttemptToken = attempt.transportAttemptToken
                 activeAttempt = null
                 startNewPingSession()
-                // Stop advertising/discovery during the active one-to-one test session.
-                launchTransportCall {
-                    runTransportUnit { transport.stopAdvertising() }
-                    runTransportUnit { transport.stopDiscovery() }
-                }
+                // Stop advertising/discovery through the sequenced radio controllers so stale stops
+                // cannot overwrite a later user start.
+                requestStopAdvertising(logStopped = false)
+                requestStopDiscovery(cancelOutgoingRequest = false, logStopped = false)
                 _state.update { state ->
                     activeSessionErrorMessage = null
                     appendLog(
@@ -1049,7 +1459,10 @@ class SessionController(
 
             is TransportEvent.ConnectionRejected -> {
                 val attempt = activeAttempt
-                if (attempt == null || attempt.peerId != event.peerId) {
+                if (attempt == null ||
+                    attempt.peerId != event.peerId ||
+                    !attemptTokenMatchesForAttempt(attempt, event.attemptToken)
+                ) {
                     _state.update { state ->
                         appendLog(state, "Ignored stale rejection callback.")
                     }
@@ -1075,7 +1488,10 @@ class SessionController(
 
             is TransportEvent.ConnectionFailed -> {
                 val attempt = activeAttempt
-                if (attempt == null || attempt.peerId != event.peerId) {
+                if (attempt == null ||
+                    attempt.peerId != event.peerId ||
+                    !attemptTokenMatchesForAttempt(attempt, event.attemptToken)
+                ) {
                     _state.update { state ->
                         appendLog(state, "Ignored stale connection-failure callback.")
                     }
@@ -1100,8 +1516,11 @@ class SessionController(
             }
 
             is TransportEvent.Disconnected -> {
-                val matchesConnected = _state.value.connectedPeer?.peerId == event.peerId
-                val matchingAttempt = activeAttempt?.takeIf { it.peerId == event.peerId }
+                val matchesConnected = _state.value.connectedPeer?.peerId == event.peerId &&
+                    attemptTokenMatchesForAuth(activeTransportAttemptToken, event.attemptToken)
+                val matchingAttempt = activeAttempt?.takeIf {
+                    it.peerId == event.peerId && attemptTokenMatchesForAttempt(it, event.attemptToken)
+                }
                 if (!matchesConnected && matchingAttempt == null) {
                     _state.update { state ->
                         appendLog(state, "Ignored stale disconnect callback.")
@@ -1170,6 +1589,25 @@ class SessionController(
         }
     }
 
+    private fun tokensMatch(expected: Long?, actual: Long?): Boolean {
+        if (expected == null && actual == null) return true
+        return expected != null && expected == actual
+    }
+
+    private fun attemptTokenMatchesForAuth(expected: Long?, actual: Long?): Boolean {
+        if (expected == null && actual == null) return true
+        if (expected != null) return actual == expected
+        // Expected null (untagged attempt) should never accept an event bearing a different session token.
+        return actual == null
+    }
+
+    private fun attemptTokenMatchesForAttempt(attempt: ConnectionAttempt, actual: Long?): Boolean {
+        return when (attempt.kind) {
+            AttemptKind.AUTHENTICATION -> attemptTokenMatchesForAuth(attempt.transportAttemptToken, actual)
+            AttemptKind.OUTGOING_REQUEST -> actual == null || attempt.transportAttemptToken == actual
+        }
+    }
+
     private fun handleIncomingBytes(peerId: String, bytes: ByteArray) {
         val activePeer = _state.value.connectedPeer
         if (activePeer == null || activePeer.peerId != peerId) {
@@ -1206,7 +1644,7 @@ class SessionController(
                                 onFailure = { Result.failure(it) },
                             )
                             if (!closeRequested.get()) {
-                                enqueue(
+                                enqueueControl(
                                     Command.SendPongFinished(
                                         sessionId = sessionAtReceive,
                                         peerId = peerId,
@@ -1280,7 +1718,7 @@ class SessionController(
         val job = operationsScope.launch {
             delay(connectionTimeoutMs)
             if (!isActive || closeRequested.get()) return@launch
-            enqueue(
+            enqueueControl(
                 Command.TimeoutExpired(
                     attemptId = attempt.id,
                     kind = attempt.kind,
@@ -1317,6 +1755,7 @@ class SessionController(
 
     private fun clearPingSession() {
         activeSessionId = null
+        activeTransportAttemptToken = null
         nextPingSequence = 1L
         pendingPings.clear()
     }
@@ -1330,13 +1769,22 @@ class SessionController(
     }
 
     private fun finalizeClose() {
+        if (closed) return
         closed = true
         eventsJob.cancel()
         operationsJob.cancel()
         cancelAnyTimeout()
         activeAttempt = null
         clearPingSession()
+        cleaningUpEndpoints.clear()
+        cleanupIdsByPeer.clear()
         activeSessionErrorMessage = null
+        advertisingIntent = false
+        advertisingInFlight = false
+        discoveryIntent = false
+        discoveryInFlight = false
+        queuedPayloadCountCounter.set(0)
+        queuedPayloadBytesCounter.set(0L)
         if (releasedOnce.compareAndSet(false, true)) {
             runCatching { transport.release() }
         }
@@ -1353,6 +1801,8 @@ class SessionController(
                     lastPingSequence = 0L,
                     lastPongSequence = null,
                     lastPongRoundTripMs = null,
+                    pendingCleanupPeerIds = emptySet(),
+                    droppedPayloadCount = droppedPayloadCounter.get(),
                     statusMessage = "Session controller closed.",
                     errorMessage = null,
                     isClosed = true,
@@ -1360,7 +1810,9 @@ class SessionController(
                 "Session controller closed.",
             )
         }
-        commandQueue.close()
+        controlQueue.close()
+        payloadQueue.close()
+        closeChannel.close()
         ownerJob.cancel()
     }
 
@@ -1388,6 +1840,9 @@ class SessionController(
     companion object {
         const val DEFAULT_SERVICE_ID: String = "dev.projectlink.prototype.nearby"
         const val DEFAULT_CONNECTION_TIMEOUT_MS: Long = 30_000L
+        const val DEFAULT_MAX_QUEUED_PAYLOAD_EVENTS: Int = 32
+        const val DEFAULT_MAX_QUEUED_PAYLOAD_BYTES: Long = 256L * 1024L
+        private const val CONTROL_QUEUE_CAPACITY: Int = 256
         private const val MAX_LOG_ENTRIES: Int = 25
     }
 }

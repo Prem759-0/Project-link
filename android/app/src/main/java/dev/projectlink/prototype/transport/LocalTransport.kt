@@ -49,6 +49,7 @@ data class PendingAuthentication(
     val unverifiedDisplayName: String,
     val authToken: String,
     val isIncoming: Boolean,
+    val attemptToken: Long? = null,
 )
 
 /**
@@ -79,10 +80,25 @@ sealed interface TransportEvent {
     data class PeerFound(val peer: DiscoveredPeer) : TransportEvent
     data class PeerLost(val peerId: String) : TransportEvent
     data class ConnectionInitiated(val authentication: PendingAuthentication) : TransportEvent
-    data class ConnectionEstablished(val peer: ConnectedPeer) : TransportEvent
-    data class ConnectionRejected(val peerId: String, val detail: String) : TransportEvent
-    data class ConnectionFailed(val peerId: String, val detail: String) : TransportEvent
-    data class Disconnected(val peerId: String, val reason: String) : TransportEvent
+    data class ConnectionEstablished(
+        val peer: ConnectedPeer,
+        val attemptToken: Long? = null,
+    ) : TransportEvent
+    data class ConnectionRejected(
+        val peerId: String,
+        val detail: String,
+        val attemptToken: Long? = null,
+    ) : TransportEvent
+    data class ConnectionFailed(
+        val peerId: String,
+        val detail: String,
+        val attemptToken: Long? = null,
+    ) : TransportEvent
+    data class Disconnected(
+        val peerId: String,
+        val reason: String,
+        val attemptToken: Long? = null,
+    ) : TransportEvent
     data class BytesReceived(val peerId: String, val payloadId: Long, val bytes: ByteArray) : TransportEvent
     data class PayloadTransferProgress(
         val peerId: String,
