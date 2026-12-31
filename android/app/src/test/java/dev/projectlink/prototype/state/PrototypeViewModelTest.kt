@@ -67,8 +67,8 @@ class PrototypeViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun createViewModel(transport: FakeTransport): PrototypeViewModel {
-        return PrototypeViewModel(
+    private fun createController(transport: FakeTransport): SessionController {
+        return SessionController(
             transport = transport,
             serviceId = "dev.projectlink.test",
             localDisplayName = "LINK-Temp-TEST",
@@ -78,7 +78,12 @@ class PrototypeViewModelTest {
                 nextSessionIndex++
                 nextSessionIndex.toString(16).padStart(16, '0')
             },
+            dispatcher = dispatcher,
         )
+    }
+
+    private fun createViewModel(transport: FakeTransport): PrototypeViewModel {
+        return PrototypeViewModel(sessionController = createController(transport))
     }
 
     @Test
@@ -804,10 +809,12 @@ class PrototypeViewModelTest {
         assertNotNull(vm.uiState.value.errorMessage)
     }
 
-    // Scenario 10: ViewModel cleanup releases both transport and identity resources even if one throws.
+    // Task 3.3I.1: ViewModel clearing closes only UI-scoped identity resources and must NOT release
+    // the SessionController or underlying transport.
     @Test
-    fun viewModelCleanup_releasesBothIdentityAndTransportResources() = runTest(dispatcher) {
+    fun viewModelCleanup_closesIdentityWithoutReleasingSessionController() = runTest(dispatcher) {
         val transport = FakeTransport(throwOnRelease = true)
+        val controller = createController(transport)
         val store = CountingFakeStore()
         val bootstrap = LocalIdentityBootstrap(
             identityProvider = DefaultDeviceIdentityProvider(NoOpThrowingBackend()),
@@ -821,11 +828,7 @@ class PrototypeViewModelTest {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return PrototypeViewModel(
-                    transport = transport,
-                    serviceId = "dev.projectlink.test",
-                    localDisplayName = "LINK-Temp-CLEAN",
-                    connectionTimeoutMs = 10_000L,
-                    clockMs = { fakeClock },
+                    sessionController = controller,
                     identityBootstrap = bootstrap,
                 ) as T
             }
@@ -835,8 +838,88 @@ class PrototypeViewModelTest {
         assertNotNull(vm.uiState.value.localIdentityState)
 
         viewModelStore.clear()
-        assertEquals(1, transport.releaseCalls)
         assertEquals(1, store.closeCalls)
+        assertEquals(0, transport.releaseCalls)
+        assertFalse(controller.state.value.isClosed)
+
+        // Future service owner closing the controller releases the transport safely (even if it throws).
+        controller.close()
+        assertTrue(controller.state.value.isClosed)
+        assertEquals(1, transport.releaseCalls)
+    }
+
+    // Task 3.3I.1: Active session survives ViewModel clearing and remains available to a replacement UI observer.
+    @Test
+    fun clearedViewModel_activeSessionRemainsAvailableToReplacementViewModel() = runTest(dispatcher) {
+        val transport = FakeTransport()
+        val controller = createController(transport)
+
+        val firstStore = ViewModelStore()
+        val firstVm = ViewModelProvider(
+            firstStore,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return PrototypeViewModel(sessionController = controller) as T
+                }
+            },
+        )[PrototypeViewModel::class.java]
+        runCurrent()
+
+        connectPeer(transport, firstVm, peerId = "ep-survive", displayName = "LINK-Temp-SRV", token = "8181")
+        firstVm.sendPing()
+        runCurrent()
+        val sentPing = PingPongProtocol.decode(transport.sentPayloads.last()).getOrThrow() as PrototypeMessage.Ping
+        assertEquals(1L, firstVm.uiState.value.lastPingSequence)
+
+        // Destroy first ViewModel without disconnecting.
+        firstStore.clear()
+        assertEquals(0, transport.releaseCalls)
+        assertTrue(transport.disconnectedPeers.isEmpty())
+        assertFalse(controller.state.value.isClosed)
+        assertEquals("ep-survive", controller.state.value.connectedPeer?.peerId)
+
+        // Attach a replacement ViewModel observing the same SessionController.
+        val secondStore = ViewModelStore()
+        val secondVm = ViewModelProvider(
+            secondStore,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return PrototypeViewModel(sessionController = controller) as T
+                }
+            },
+        )[PrototypeViewModel::class.java]
+        runCurrent()
+
+        assertEquals(PrototypeScreen.CONNECTED, secondVm.uiState.value.screen)
+        assertEquals("ep-survive", secondVm.uiState.value.connectedPeer?.peerId)
+        assertEquals(1L, secondVm.uiState.value.lastPingSequence)
+
+        // Receiving PONG after UI replacement completes the in-flight PING seamlessly.
+        fakeClock += 22L
+        transport.emit(
+            TransportEvent.BytesReceived(
+                peerId = "ep-survive",
+                payloadId = 5L,
+                bytes = PingPongProtocol.encode(
+                    PrototypeMessage.Pong(sentPing.sessionId, sentPing.sequence, sentPing.sentAtEpochMs, fakeClock)
+                ),
+            )
+        )
+        runCurrent()
+        assertEquals(1L, secondVm.uiState.value.lastPongSequence)
+        assertEquals(22L, secondVm.uiState.value.lastPongRoundTripMs)
+
+        // Explicit disconnect from the replacement UI tears down the active session.
+        secondVm.disconnect()
+        runCurrent()
+        assertEquals(PrototypeScreen.HOME, secondVm.uiState.value.screen)
+        assertNull(secondVm.uiState.value.connectedPeer)
+        assertEquals(listOf("ep-survive"), transport.disconnectedPeers)
+
+        secondStore.clear()
+        controller.close()
     }
 
     @Test

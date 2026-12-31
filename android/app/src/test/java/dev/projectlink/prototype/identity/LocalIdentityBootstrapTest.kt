@@ -4,6 +4,7 @@ import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.state.PrototypeScreen
 import dev.projectlink.prototype.state.PrototypeViewModel
+import dev.projectlink.prototype.state.SessionController
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
@@ -305,12 +306,16 @@ class LocalIdentityBootstrapTest {
                 ioDispatcher = testDispatcher,
             )
             val transport = MinimalFakeTransport()
-            val vm = PrototypeViewModel(
+            val controller = SessionController(
                 transport = transport,
                 serviceId = "dev.projectlink.test",
                 localDisplayName = "LINK-Temp-TEST",
                 connectionTimeoutMs = 10_000L,
                 clockMs = { 5_000L },
+                dispatcher = testDispatcher,
+            )
+            val vm = PrototypeViewModel(
+                sessionController = controller,
                 identityBootstrap = bootstrap,
             )
             runCurrent()
