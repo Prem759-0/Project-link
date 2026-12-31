@@ -7,6 +7,7 @@ import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
 import dev.projectlink.prototype.nearby.executeRejectWithRegistry
 import dev.projectlink.prototype.nearby.executeRequestConnectionWithRegistry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -541,5 +542,229 @@ class TransportCancellationTest {
         val allowedIndep2 = executeRequestConnectionWithRegistry(registry, "ep-indep-2") { invokeCount++ }
         assertTrue(allowedIndep2.isSuccess)
         assertEquals(3, invokeCount)
+    }
+
+    // Task 3.3I.10 Tests 1 & 2: Concurrent requestConnection calls for the same endpoint cannot
+    // both pass the registry check; different endpoints remain independent.
+    @Test
+    fun executeRequestConnection_concurrentSameEndpointBlocked_differentEndpointsIndependent() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        val firstGate = CompletableDeferred<Unit>()
+        var samePeerInvocations = 0
+        var otherPeerInvocations = 0
+
+        val firstJob = async {
+            executeRequestConnectionWithRegistry(registry, "ep-conc") {
+                samePeerInvocations++
+                firstGate.await()
+            }
+        }
+        runCurrent()
+        assertEquals(1, samePeerInvocations)
+        assertTrue(registry.hasRecord("ep-conc"))
+
+        // Second concurrent request for the SAME endpoint must be rejected without invoking RPC.
+        val secondResult = executeRequestConnectionWithRegistry(registry, "ep-conc") {
+            samePeerInvocations++
+        }
+        assertTrue(secondResult.isFailure)
+        assertEquals(1, samePeerInvocations)
+
+        // Concurrent request for a DIFFERENT endpoint succeeds independently.
+        val otherResult = executeRequestConnectionWithRegistry(registry, "ep-other") {
+            otherPeerInvocations++
+        }
+        assertTrue(otherResult.isSuccess)
+        assertEquals(1, otherPeerInvocations)
+
+        // Completing the first RPC retains REQUESTING until onInitiated/onTerminal/cancel arrives.
+        firstGate.complete(Unit)
+        assertTrue(firstJob.await().isSuccess)
+        assertTrue(registry.hasRecord("ep-conc"))
+        val thirdWhileAwaitingInitiation = executeRequestConnectionWithRegistry(registry, "ep-conc") {
+            samePeerInvocations++
+        }
+        assertTrue(thirdWhileAwaitingInitiation.isFailure)
+        assertEquals(1, samePeerInvocations)
+
+        // Once onInitiated arrives, it graduates cleanly to INITIATED with a fresh token.
+        val initiated = registry.onInitiated("ep-conc")
+        assertTrue(initiated is EndpointLifecycleRegistry.InitiationDecision.Accepted)
+        val token = (initiated as EndpointLifecycleRegistry.InitiationDecision.Accepted).token
+        assertEquals(token, registry.observedToken("ep-conc"))
+    }
+
+    // Task 3.3I.10 Tests 3, 10 & 11: Request failure releases only the matching un-superseded
+    // REQUESTING reservation; never releases graduated, cancelled, cleared, or newer reservations.
+    @Test
+    fun requestReservation_failureReleasesOnlyMatchingUnsupersededReservation() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        var attempts = 0
+
+        // Ordinary failure releases reservation so a later request can proceed.
+        val failResult = executeRequestConnectionWithRegistry(registry, "ep-fail-req") {
+            attempts++
+            throw IllegalStateException("transient error")
+        }
+        assertTrue(failResult.isFailure)
+        assertEquals(1, attempts)
+        assertFalse(registry.hasRecord("ep-fail-req"))
+
+        val retryResult = executeRequestConnectionWithRegistry(registry, "ep-fail-req") {
+            attempts++
+        }
+        assertTrue(retryResult.isSuccess)
+        assertEquals(2, attempts)
+        assertTrue(registry.hasRecord("ep-fail-req"))
+
+        // If onInitiated fires BEFORE request RPC fails, failure MUST NOT release the INITIATED record.
+        val gate = CompletableDeferred<Unit>()
+        val job = async {
+            executeRequestConnectionWithRegistry(registry, "ep-race-fail") {
+                gate.await()
+                throw IllegalStateException("late failure after initiation")
+            }
+        }
+        runCurrent()
+        val initiated = registry.onInitiated("ep-race-fail") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        gate.complete(Unit)
+        assertTrue(job.await().isFailure)
+        assertEquals(initiated.token, registry.observedToken("ep-race-fail"))
+
+        // Stale reservation ID cannot release a newer reservation or after clear().
+        val r1 = registry.tryReserveRequest("ep-stale-res") as EndpointLifecycleRegistry.RequestReservation.Reserved
+        assertTrue(registry.releaseRequestReservation("ep-stale-res", r1.reservationId))
+        val r2 = registry.tryReserveRequest("ep-stale-res") as EndpointLifecycleRegistry.RequestReservation.Reserved
+        assertFalse(registry.releaseRequestReservation("ep-stale-res", r1.reservationId))
+        assertTrue(registry.hasRecord("ep-stale-res"))
+
+        registry.clear()
+        assertFalse(registry.releaseRequestReservation("ep-stale-res", r2.reservationId))
+        assertFalse(registry.hasRecord("ep-stale-res"))
+    }
+
+    // Task 3.3I.10 Test 4: Cancellation during request initiation propagates cleanly and keeps the
+    // reservation fail-closed (because Google Play services Task cannot be cancelled).
+    @Test
+    fun executeRequestConnection_cancellationPropagatesAndRetainsFailClosedReservation() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        val gate = CompletableDeferred<Unit>()
+        var caughtCancel = false
+
+        val job = launch {
+            try {
+                executeRequestConnectionWithRegistry(registry, "ep-cancel-req") {
+                    gate.await()
+                }
+            } catch (_: CancellationException) {
+                caughtCancel = true
+            }
+        }
+        runCurrent()
+        assertTrue(registry.hasRecord("ep-cancel-req"))
+
+        job.cancelAndJoin()
+        assertTrue(caughtCancel)
+        // Reservation remains fail-closed until onInitiated, cancel barrier, or terminal callback.
+        assertTrue(registry.hasRecord("ep-cancel-req"))
+        var secondCalls = 0
+        assertTrue(executeRequestConnectionWithRegistry(registry, "ep-cancel-req") { secondCalls++ }.isFailure)
+        assertEquals(0, secondCalls)
+
+        // Pre-initiation cancel barrier still transitions REQUESTING -> CANCELLING cleanly.
+        val cancelStart = registry.beginCancellation("ep-cancel-req")
+        assertTrue(cancelStart is EndpointLifecycleRegistry.CancellationStart.Armed)
+        val armed = cancelStart as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.ClearedWithoutInitiation,
+            registry.completeCancellation("ep-cancel-req", opId = armed.opId),
+        )
+        assertFalse(registry.hasRecord("ep-cancel-req"))
+    }
+
+    // Task 3.3I.10 Tests 5 & 6: Failed reject and disconnect RPCs retain cancellation op in flight
+    // and never retire even after onTerminal arrives.
+    @Test
+    fun failedRejectAndDisconnectRpcs_retainQuarantineEvenAfterTerminalCallback() = runTest {
+        val registry = EndpointLifecycleRegistry()
+
+        // Failed reject RPC.
+        val rejInit = registry.onInitiated("ep-rej-fail") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val rejResult = executeRejectWithRegistry(
+            registry = registry,
+            peerId = "ep-rej-fail",
+            expectedAttemptToken = rejInit.token,
+            invokeReject = { throw IllegalStateException("reject RPC failed") },
+        )
+        assertTrue(rejResult.isFailure)
+        assertEquals(rejInit.token, registry.onTerminal("ep-rej-fail"))
+        assertTrue(registry.hasRecord("ep-rej-fail"))
+        assertTrue(registry.checkRequestAllowed("ep-rej-fail").isFailure)
+
+        // Failed disconnect RPC.
+        val dcInit = registry.onInitiated("ep-dc-fail") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        var dcThrew = false
+        try {
+            executeDisconnectWithRegistry(
+                registry = registry,
+                peerId = "ep-dc-fail",
+                expectedAttemptToken = dcInit.token,
+                invokeDisconnect = { throw IllegalStateException("disconnect RPC failed") },
+            )
+        } catch (_: IllegalStateException) {
+            dcThrew = true
+        }
+        assertTrue(dcThrew)
+        assertEquals(dcInit.token, registry.onTerminal("ep-dc-fail"))
+        assertTrue(registry.hasRecord("ep-dc-fail"))
+        assertTrue(registry.checkRequestAllowed("ep-dc-fail").isFailure)
+    }
+
+    // Task 3.3I.10 Tests 8 & 9: Terminal callback before delayed ConnectionEstablished invalidates
+    // terminalObserved so completing the in-flight cancel RPC cannot retire early; delayed
+    // ConnectionEstablished before terminal callback also waits for both signals.
+    @Test
+    fun terminalVsDelayedConnectedDuringCancellation_neverRetiresBeforeFreshTerminal() {
+        // Order 8: onTerminal -> delayed onConnected -> cancel RPC completes -> STILL retained until fresh onTerminal!
+        val regA = EndpointLifecycleRegistry()
+        val initA = regA.onInitiated("ep-t-then-c") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val cancelA = regA.beginCancellation("ep-t-then-c", expectedToken = initA.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+
+        assertEquals(initA.token, regA.onTerminal("ep-t-then-c"))
+        assertTrue(regA.hasRecord("ep-t-then-c"))
+
+        // Delayed STATUS_OK arrives after terminal while cancel is still in flight -> invalidates terminalObserved!
+        assertEquals(
+            EndpointLifecycleRegistry.ConnectedDecision.CancelledOrAmbiguous(initA.token),
+            regA.onConnected("ep-t-then-c"),
+        )
+        // Cancel RPC completes -> MUST NOT retire on the stale pre-established terminal!
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(initA.token),
+            regA.completeCancellation("ep-t-then-c", opId = cancelA.opId, expectedToken = initA.token),
+        )
+        assertTrue(regA.hasRecord("ep-t-then-c"))
+        assertTrue(regA.checkRequestAllowed("ep-t-then-c").isFailure)
+
+        // Fresh terminal callback retires cleanly.
+        assertEquals(initA.token, regA.onTerminal("ep-t-then-c"))
+        assertFalse(regA.hasRecord("ep-t-then-c"))
+
+        // Order 9: delayed onConnected -> cancel RPC completes -> STILL retained until terminal callback.
+        val regB = EndpointLifecycleRegistry()
+        val initB = regB.onInitiated("ep-c-then-t") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val cancelB = regB.beginCancellation("ep-c-then-t", expectedToken = initB.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+
+        assertEquals(
+            EndpointLifecycleRegistry.ConnectedDecision.CancelledOrAmbiguous(initB.token),
+            regB.onConnected("ep-c-then-t"),
+        )
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(initB.token),
+            regB.completeCancellation("ep-c-then-t", opId = cancelB.opId, expectedToken = initB.token),
+        )
+        assertTrue(regB.hasRecord("ep-c-then-t"))
+        assertEquals(initB.token, regB.onTerminal("ep-c-then-t"))
+        assertFalse(regB.hasRecord("ep-c-then-t"))
     }
 }

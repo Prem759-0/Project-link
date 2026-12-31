@@ -148,6 +148,7 @@ internal class BoundedControlEventEmitter<T>(
 internal class EndpointLifecycleRegistry {
 
     enum class EndpointLifecyclePhase {
+        REQUESTING,
         INITIATED,
         CONNECTED,
         CANCELLING,
@@ -159,9 +160,15 @@ internal class EndpointLifecycleRegistry {
         val phase: EndpointLifecyclePhase,
         val activeCancellationIds: Set<Long> = emptySet(),
         val terminalObserved: Boolean = false,
+        val requestReservationId: Long = 0L,
     ) {
         val cancellationInFlight: Boolean
             get() = activeCancellationIds.isNotEmpty()
+    }
+
+    sealed interface RequestReservation {
+        data class Reserved(val reservationId: Long) : RequestReservation
+        data class Blocked(val reason: String) : RequestReservation
     }
 
     sealed interface InitiationDecision {
@@ -198,11 +205,15 @@ internal class EndpointLifecycleRegistry {
     private val records = HashMap<String, LifecycleRecord>()
     private var nextToken: Long = 1L
     private var nextCancellationOpId: Long = 1L
+    private var nextRequestReservationId: Long = 1L
 
     fun onInitiated(endpointId: String): InitiationDecision = synchronized(lock) {
         val existing = records[endpointId]
         when {
-            existing == null -> {
+            existing == null ||
+                (existing.phase == EndpointLifecyclePhase.REQUESTING &&
+                    !existing.cancellationInFlight &&
+                    !existing.terminalObserved) -> {
                 val token = nextToken++
                 records[endpointId] = LifecycleRecord(
                     token = token,
@@ -261,6 +272,7 @@ internal class EndpointLifecycleRegistry {
         records[endpointId] = existing.copy(
             phase = EndpointLifecyclePhase.CANCELLING,
             activeCancellationIds = existing.activeCancellationIds + opId,
+            requestReservationId = 0L,
         )
         return CancellationStart.Armed(opId = opId, token = existing.token.takeIf { it > 0L })
     }
@@ -324,6 +336,17 @@ internal class EndpointLifecycleRegistry {
                 records[endpointId] = existing.copy(phase = EndpointLifecyclePhase.CONNECTED)
                 ConnectedDecision.Matched(existing.token)
             }
+            existing.phase == EndpointLifecyclePhase.CANCELLING && existing.terminalObserved -> {
+                // Delayed STATUS_OK arrived after an earlier terminal callback while cancelling:
+                // invalidate the stale terminal observation so cancellation cannot retire early
+                // before a fresh terminal callback arrives.
+                records[endpointId] = existing.copy(terminalObserved = false)
+                if (existing.token > 0L) {
+                    ConnectedDecision.CancelledOrAmbiguous(existing.token)
+                } else {
+                    ConnectedDecision.Untracked
+                }
+            }
             existing.token > 0L -> ConnectedDecision.CancelledOrAmbiguous(existing.token)
             else -> ConnectedDecision.Untracked
         }
@@ -344,12 +367,54 @@ internal class EndpointLifecycleRegistry {
     }
 
     /**
-     * Fail-closed reuse barrier consulted before `connectionsClient.requestConnection()`.
+     * Atomically reserves [endpointId] before invoking `connectionsClient.requestConnection()`.
      *
-     * Refuses a new outgoing request whenever the endpoint still has any unresolved lifecycle
-     * record (initiated, connected, cancelling, awaiting terminal callback, or ambiguous).
+     * Prevents concurrent check-then-act duplicate requests without holding [lock] across Play
+     * services RPCs. Fails closed whenever any unresolved lifecycle record exists (including
+     * `REQUESTING`, `INITIATED`, `CONNECTED`, `CANCELLING`, awaiting terminal callback, or
+     * `AMBIGUOUS_BLOCKED`).
+     *
      * Note: absence of a registry record does NOT prove a prior controller-side tombstone
      * (`PRE_INITIATION_DRAIN_UNPROVEN`) is safe to clear.
+     */
+    fun tryReserveRequest(endpointId: String): RequestReservation = synchronized(lock) {
+        val existing = records[endpointId]
+        if (existing != null) {
+            return RequestReservation.Blocked(
+                "Blocked requestConnection for endpoint $endpointId: unresolved lifecycle " +
+                    "(phase=${existing.phase}, token=${existing.token}, activeCancelOps=${existing.activeCancellationIds.size}, " +
+                    "terminalObserved=${existing.terminalObserved})."
+            )
+        }
+        val reservationId = nextRequestReservationId++
+        records[endpointId] = LifecycleRecord(
+            token = 0L,
+            phase = EndpointLifecyclePhase.REQUESTING,
+            requestReservationId = reservationId,
+        )
+        return RequestReservation.Reserved(reservationId)
+    }
+
+    /**
+     * Releases a request reservation ONLY if [endpointId] is still in `REQUESTING` with the exact
+     * [reservationId] and has neither graduated (`onInitiated`), entered cancellation, nor seen a
+     * terminal callback. Safe no-op if superseded by any newer lifecycle or cleared on release.
+     */
+    fun releaseRequestReservation(endpointId: String, reservationId: Long): Boolean = synchronized(lock) {
+        val existing = records[endpointId] ?: return false
+        if (existing.phase != EndpointLifecyclePhase.REQUESTING ||
+            existing.requestReservationId != reservationId ||
+            existing.cancellationInFlight ||
+            existing.terminalObserved
+        ) {
+            return false
+        }
+        records.remove(endpointId)
+        return true
+    }
+
+    /**
+     * Fail-closed read-only check mirroring [tryReserveRequest] without creating a reservation.
      */
     fun checkRequestAllowed(endpointId: String): Result<Unit> = synchronized(lock) {
         val existing = records[endpointId] ?: return Result.success(Unit)
@@ -384,11 +449,22 @@ internal suspend fun executeRequestConnectionWithRegistry(
     peerId: String,
     invokeRequest: suspend () -> Unit,
 ): Result<Unit> {
-    val allowed = registry.checkRequestAllowed(peerId)
-    if (allowed.isFailure) {
-        return allowed
+    val reservation = registry.tryReserveRequest(peerId)
+    val reservationId = when (reservation) {
+        is EndpointLifecycleRegistry.RequestReservation.Reserved -> reservation.reservationId
+        is EndpointLifecycleRegistry.RequestReservation.Blocked -> {
+            return Result.failure(IllegalStateException(reservation.reason))
+        }
     }
-    return runTransportCatching { invokeRequest() }
+    // Note: Do NOT release on coroutine cancellation after invokeRequest() begins because
+    // Google Play services Task exposes no cancellation API; keeping the reservation fails
+    // closed against a second overlapping request racing the still-live platform task.
+    // Ordinary RPC failure releases ONLY if this exact REQUESTING reservation was not superseded.
+    val result = runTransportCatching { invokeRequest() }
+    if (result.isFailure) {
+        registry.releaseRequestReservation(peerId, reservationId)
+    }
+    return result
 }
 
 internal suspend fun executeRejectWithRegistry(
