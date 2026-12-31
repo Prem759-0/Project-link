@@ -87,9 +87,10 @@ data class SessionState(
  * - `PENDING_AUTH_REJECT`: `rejectConnection()` Task completion does NOT confirm terminal
  *   lifecycle completion; the endpoint remains quarantined until matching `ConnectionRejected`,
  *   `ConnectionFailed`, or `Disconnected` arrives.
- * - `PRE_INITIATION_CANCEL`: per Google docs, cancelling `requestConnection()` before
- *   `onConnectionInitiated()` produces NO `onDisconnected()` callback; quarantine is released
- *   upon successful RPC completion with an explicit log note (or kept `FAILED` if RPC fails).
+ * - `PRE_INITIATION_CANCEL`: cancelling `requestConnection()` before `onConnectionInitiated()`
+ *   cannot prove platform callback drainage from two `null` token observations. Successful RPC
+ *   retains a fail-closed `PRE_INITIATION_DRAIN_UNPROVEN` tombstone until `close()` / `release()`
+ *   (or upgrades to `POST_INITIATION_CANCEL` with explicit rejection if delayed initiation arrives).
  * - Any cleanup RPC failure keeps the endpoint quarantined (`CleanupState.FAILED`) with no manual
  *   bypass exposed.
  */
@@ -122,6 +123,7 @@ class SessionController(
         AWAITING_RPC_AND_CALLBACK,
         AWAITING_RPC_COMPLETION,
         AWAITING_LIFECYCLE_CALLBACK,
+        PRE_INITIATION_DRAIN_UNPROVEN,
         FAILED,
         AMBIGUOUS_BLOCKED,
     }
@@ -733,7 +735,7 @@ class SessionController(
             runTransportUnit { transport.stopAdvertising() }
             runTransportUnit { transport.stopDiscovery() }
             if (peerId != null) {
-                runTransportUnit { transport.disconnectFromPeer(peerId) }
+                runTransportUnit { transport.disconnectFromPeer(peerId, expectedAttemptToken = token) }
             }
         }
     }
@@ -811,6 +813,8 @@ class SessionController(
                     val message = when (cleanup.state) {
                         CleanupState.AMBIGUOUS_BLOCKED ->
                             "Endpoint lifecycle became ambiguous; blocked until controller closure."
+                        CleanupState.PRE_INITIATION_DRAIN_UNPROVEN ->
+                            "Previous cancellation completed, but callback drainage is unproven; refusing unsafe reuse until session closure."
                         CleanupState.FAILED -> "Endpoint cleanup failed earlier; refusing unsafe reuse."
                         CleanupState.AWAITING_RPC_COMPLETION ->
                             "Terminal callback received; awaiting cleanup operation completion before reusing this device."
@@ -988,8 +992,9 @@ class SessionController(
                 }
 
                 launchTransportCall {
-                    val result = runTransportCatching { transport.rejectConnection(attempt.peerId) }
-                        .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                    val result = runTransportCatching {
+                        transport.rejectConnection(attempt.peerId, expectedAttemptToken = attempt.transportAttemptToken)
+                    }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
                     if (!closeRequested.get()) {
                         enqueueControlOrFailClosed(
                             Command.EndpointCleanupRpcFinished(
@@ -1020,29 +1025,55 @@ class SessionController(
                                 val lateObservedToken = command.observedTokenAfterRpc
                                 if (lateObservedToken != null) {
                                     // Adapter observed onConnectionInitiated before/during cancel RPC:
-                                    // upgrade to POST_INITIATION_CANCEL and retain quarantine until
-                                    // matching terminal lifecycle confirmation arrives.
-                                    cleaningUpEndpoints[command.peerId] = existing.copy(
+                                    // upgrade with a new cleanupId to POST_INITIATION_CANCEL, explicitly
+                                    // reject, and require both reject RPC success and matching terminal callback.
+                                    val upgradedCleanupId = nextCleanupId++
+                                    cleanupIdsByPeer[command.peerId] = upgradedCleanupId
+                                    cleaningUpEndpoints[command.peerId] = EndpointCleanup(
+                                        peerId = command.peerId,
                                         attemptToken = lateObservedToken,
                                         reason = CleanupReason.POST_INITIATION_CANCEL,
-                                        rpcSucceeded = true,
-                                        state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
+                                        state = CleanupState.AWAITING_RPC_AND_CALLBACK,
+                                        rpcSucceeded = false,
+                                        terminalConfirmed = false,
                                     )
                                     _state.update { current ->
                                         appendLog(
                                             current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Adapter observed initiation during cancel (token=$lateObservedToken); keeping endpoint quarantined until terminal callback.",
+                                            "Adapter observed initiation during cancel (token=$lateObservedToken); upgraded to POST_INITIATION_CANCEL and rejecting explicitly.",
                                         )
                                     }
+                                    launchTransportCall {
+                                        val rejectResult = runTransportCatching {
+                                            transport.rejectConnection(
+                                                command.peerId,
+                                                expectedAttemptToken = lateObservedToken,
+                                            )
+                                        }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                                        if (!closeRequested.get()) {
+                                            enqueueControlOrFailClosed(
+                                                Command.EndpointCleanupRpcFinished(
+                                                    cleanupId = upgradedCleanupId,
+                                                    peerId = command.peerId,
+                                                    result = rejectResult,
+                                                    observedTokenAfterRpc = transport.observedAttemptToken(command.peerId),
+                                                ),
+                                                reason = "Control queue saturated during late-initiation rejection.",
+                                            )
+                                        }
+                                    }
                                 } else {
-                                    // Both before and after cancel RPC, adapter never observed
-                                    // onConnectionInitiated -> no onDisconnected callback expected.
-                                    cleaningUpEndpoints.remove(command.peerId)
-                                    cleanupIdsByPeer.remove(command.peerId)
+                                    // Fail-closed: two null token observations do NOT prove platform
+                                    // callback drainage. Retain a cancellation tombstone until close/release
+                                    // (or upgrade to POST_INITIATION_CANCEL if a delayed initiation arrives).
+                                    cleaningUpEndpoints[command.peerId] = existing.copy(
+                                        rpcSucceeded = true,
+                                        state = CleanupState.PRE_INITIATION_DRAIN_UNPROVEN,
+                                    )
                                     _state.update { current ->
                                         appendLog(
                                             current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
-                                            "Pre-initiation request cancelled; adapter never observed initiation (no onDisconnected callback expected; null snapshots do not prove platform callback draining).",
+                                            "Pre-initiation cancel RPC succeeded, but callback drainage is unproven (PRE_INITIATION_DRAIN_UNPROVEN); keeping endpoint quarantined until close/release.",
                                         )
                                     }
                                 }
@@ -1265,10 +1296,12 @@ class SessionController(
                             lastPongSequence = null,
                             lastPongRoundTripMs = null,
                             pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
-                            statusMessage = if (peerId != null && cleanupReason != CleanupReason.PRE_INITIATION_CANCEL) {
-                                "Disconnected locally; awaiting transport confirmation."
-                            } else {
-                                "Disconnected. Temporary session cleared."
+                            statusMessage = when {
+                                peerId != null && cleanupReason == CleanupReason.PRE_INITIATION_CANCEL ->
+                                    "Disconnected locally; callback drainage unproven."
+                                peerId != null ->
+                                    "Disconnected locally; awaiting transport confirmation."
+                                else -> "Disconnected. Temporary session cleared."
                             },
                             errorMessage = null,
                         ),
@@ -1282,10 +1315,13 @@ class SessionController(
                 if (peerId != null && cleanupId != null) {
                     launchTransportCall {
                         val result = if (cleanupReason == CleanupReason.PENDING_AUTH_REJECT) {
-                            runTransportCatching { transport.rejectConnection(peerId) }
-                                .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                            runTransportCatching {
+                                transport.rejectConnection(peerId, expectedAttemptToken = token)
+                            }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
                         } else {
-                            runTransportCatching { transport.disconnectFromPeer(peerId) }
+                            runTransportCatching {
+                                transport.disconnectFromPeer(peerId, expectedAttemptToken = token)
+                            }
                         }
                         if (!closeRequested.get()) {
                             enqueueControlOrFailClosed(
@@ -1357,10 +1393,13 @@ class SessionController(
 
         launchTransportCall {
             val result = if (timeout.kind == AttemptKind.AUTHENTICATION) {
-                runTransportCatching { transport.rejectConnection(timeout.peerId) }
-                    .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                runTransportCatching {
+                    transport.rejectConnection(timeout.peerId, expectedAttemptToken = cleanupToken)
+                }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
             } else {
-                runTransportCatching { transport.disconnectFromPeer(timeout.peerId) }
+                runTransportCatching {
+                    transport.disconnectFromPeer(timeout.peerId, expectedAttemptToken = cleanupToken)
+                }
             }
             if (!closeRequested.get()) {
                 enqueueControlOrFailClosed(
@@ -1716,8 +1755,9 @@ class SessionController(
                     )
                 }
                 launchTransportCall {
-                    val result = runTransportCatching { transport.rejectConnection(auth.peerId) }
-                        .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                    val result = runTransportCatching {
+                        transport.rejectConnection(auth.peerId, expectedAttemptToken = auth.attemptToken)
+                    }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
                     if (!closeRequested.get()) {
                         enqueueControlOrFailClosed(
                             Command.EndpointCleanupRpcFinished(
@@ -1776,8 +1816,9 @@ class SessionController(
             )
         }
         launchTransportCall {
-            val result = runTransportCatching { transport.rejectConnection(peerId) }
-                .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+            val result = runTransportCatching {
+                transport.rejectConnection(peerId, expectedAttemptToken = attemptToken)
+            }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
             if (!closeRequested.get()) {
                 enqueueControlOrFailClosed(
                     Command.EndpointCleanupRpcFinished(
@@ -1811,6 +1852,17 @@ class SessionController(
     private fun tryConfirmCleanupFromLifecycle(peerId: String, eventToken: Long?, callbackLabel: String): Boolean {
         val cleanup = cleaningUpEndpoints[peerId] ?: return false
         if (cleanup.state == CleanupState.FAILED || cleanup.state == CleanupState.AMBIGUOUS_BLOCKED) {
+            return false
+        }
+        if (cleanup.state == CleanupState.PRE_INITIATION_DRAIN_UNPROVEN) {
+            if (eventToken != null) {
+                markCleanupAmbiguous(
+                    peerId = peerId,
+                    existing = cleanup,
+                    message = "Unexpected terminal callback (token=$eventToken) arrived during PRE_INITIATION_DRAIN_UNPROVEN tombstone; endpoint marked AMBIGUOUS_BLOCKED until closure.",
+                )
+                return true
+            }
             return false
         }
         // Strictly newer token while cleaning up an older lifecycle is genuinely ambiguous.
@@ -2033,7 +2085,12 @@ class SessionController(
                             )
                         }
                         launchTransportCall {
-                            val result = runTransportCatching { transport.disconnectFromPeer(event.peer.peerId) }
+                            val result = runTransportCatching {
+                                transport.disconnectFromPeer(
+                                    event.peer.peerId,
+                                    expectedAttemptToken = event.attemptToken,
+                                )
+                            }
                             if (!closeRequested.get()) {
                                 enqueueControlOrFailClosed(
                                     Command.EndpointCleanupRpcFinished(

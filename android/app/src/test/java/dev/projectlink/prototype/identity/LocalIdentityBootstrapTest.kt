@@ -460,12 +460,12 @@ class LocalIdentityBootstrapTest {
         override suspend fun stopDiscovery() = Unit
         override suspend fun requestConnection(localDisplayName: String, peerId: String) = Result.success(Unit)
         override suspend fun acceptConnection(peerId: String) = Result.success(Unit)
-        override suspend fun rejectConnection(peerId: String) = Result.success(Unit)
+        override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?) = Result.success(Unit)
         override suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long> {
             sentPayloads.add(bytes)
             return Result.success(sentPayloads.size.toLong())
         }
-        override suspend fun disconnectFromPeer(peerId: String) = Unit
+        override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) = Unit
         override fun release() = Unit
     }
 }

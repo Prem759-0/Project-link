@@ -1229,7 +1229,7 @@ class PrototypeViewModelTest {
             return Result.success(Unit)
         }
 
-        override suspend fun rejectConnection(peerId: String): Result<Unit> {
+        override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?): Result<Unit> {
             if (throwOnOperations) throw IllegalStateException("Reject boom")
             rejectedPeers.add(peerId)
             return Result.success(Unit)
@@ -1246,7 +1246,7 @@ class PrototypeViewModelTest {
             }
         }
 
-        override suspend fun disconnectFromPeer(peerId: String) {
+        override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) {
             if (throwOnOperations) throw IllegalStateException("Disconnect boom")
             disconnectedPeers.add(peerId)
         }

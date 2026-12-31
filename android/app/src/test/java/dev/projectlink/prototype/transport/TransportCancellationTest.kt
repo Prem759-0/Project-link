@@ -3,6 +3,8 @@ package dev.projectlink.prototype.transport
 import dev.projectlink.prototype.nearby.BoundedControlEventEmitter
 import dev.projectlink.prototype.nearby.EndpointLifecycleRegistry
 import dev.projectlink.prototype.nearby.awaitTaskOutcome
+import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
+import dev.projectlink.prototype.nearby.executeRejectWithRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -187,7 +189,9 @@ class TransportCancellationTest {
 
         // 1. Begin pre-initiation cancellation -> arms barrier with no token yet.
         val start = registry.beginCancellation("ep-race")
-        assertEquals(EndpointLifecycleRegistry.CancellationStart.Armed(null), start)
+        assertTrue(start is EndpointLifecycleRegistry.CancellationStart.Armed)
+        val armed = start as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertNull(armed.token)
 
         // 2. Initiation races in BEFORE disconnectFromEndpoint() finishes -> fresh token assigned under barrier.
         val decision = registry.onInitiated("ep-race")
@@ -196,7 +200,7 @@ class TransportCancellationTest {
         assertEquals(token, registry.observedToken("ep-race"))
 
         // 3. Completing cancellation MUST observe initiation and keep record awaiting terminal callback!
-        val outcome = registry.completeCancellation("ep-race")
+        val outcome = registry.completeCancellation("ep-race", opId = armed.opId)
         assertEquals(EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(token), outcome)
         assertEquals(token, registry.observedToken("ep-race"))
 
@@ -213,10 +217,11 @@ class TransportCancellationTest {
     @Test
     fun endpointLifecycleRegistry_preInitiationWithoutInitiation_clearsCleanly() {
         val registry = EndpointLifecycleRegistry()
-        assertEquals(EndpointLifecycleRegistry.CancellationStart.Armed(null), registry.beginCancellation("ep-clean"))
+        val start = registry.beginCancellation("ep-clean") as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertNull(start.token)
         assertEquals(
             EndpointLifecycleRegistry.CancelCompletionOutcome.ClearedWithoutInitiation,
-            registry.completeCancellation("ep-clean"),
+            registry.completeCancellation("ep-clean", opId = start.opId),
         )
         assertNull(registry.observedToken("ep-clean"))
         assertFalse(registry.hasRecord("ep-clean"))
@@ -230,10 +235,8 @@ class TransportCancellationTest {
         val initiated = registry.onInitiated("ep-2sig") as EndpointLifecycleRegistry.InitiationDecision.Accepted
         val token = initiated.token
 
-        assertEquals(
-            EndpointLifecycleRegistry.CancellationStart.Armed(token),
-            registry.beginCancellation("ep-2sig", expectedToken = token),
-        )
+        val start2sig = registry.beginCancellation("ep-2sig", expectedToken = token) as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertEquals(token, start2sig.token)
 
         // Terminal callback arrives BEFORE cancellation RPC finishes -> MUST retain record!
         assertEquals(token, registry.onTerminal("ep-2sig"))
@@ -247,15 +250,13 @@ class TransportCancellationTest {
 
         // Separate clean endpoint verifying normal two-signal retirement + no recreation.
         val clean = registry.onInitiated("ep-retire") as EndpointLifecycleRegistry.InitiationDecision.Accepted
-        assertEquals(
-            EndpointLifecycleRegistry.CancellationStart.Armed(clean.token),
-            registry.beginCancellation("ep-retire", expectedToken = clean.token),
-        )
+        val startClean = registry.beginCancellation("ep-retire", expectedToken = clean.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertEquals(clean.token, startClean.token)
         assertEquals(clean.token, registry.onTerminal("ep-retire"))
         assertTrue(registry.hasRecord("ep-retire"))
         assertEquals(
             EndpointLifecycleRegistry.CancelCompletionOutcome.Retired(clean.token),
-            registry.completeCancellation("ep-retire", expectedToken = clean.token),
+            registry.completeCancellation("ep-retire", opId = startClean.opId, expectedToken = clean.token),
         )
         assertFalse(registry.hasRecord("ep-retire"))
 
@@ -265,6 +266,108 @@ class TransportCancellationTest {
             registry.beginCancellation("ep-retire", expectedToken = clean.token),
         )
         assertFalse(registry.hasRecord("ep-retire"))
+    }
+
+    // Task 3.3I.8 Test 12: Overlapping disconnect + reject operations with a terminal callback in between
+    // retire the registry record ONLY after BOTH operations complete (both completion orders tested).
+    @Test
+    fun endpointLifecycleRegistry_overlappingCancellations_retireOnlyAfterBothOpsAndTerminal() {
+        // Order A: disconnect finishes -> terminal arrives -> reject finishes.
+        val regA = EndpointLifecycleRegistry()
+        val dcStartA = regA.beginCancellation("ep-ov") as EndpointLifecycleRegistry.CancellationStart.Armed
+        val lateA = regA.onInitiated("ep-ov") as EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation
+        val rejStartA = regA.beginCancellation("ep-ov", expectedToken = lateA.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.CancellationsStillInFlight(lateA.token, 1),
+            regA.completeCancellation("ep-ov", opId = dcStartA.opId),
+        )
+        assertEquals(lateA.token, regA.onTerminal("ep-ov"))
+        assertTrue(regA.hasRecord("ep-ov"))
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.Retired(lateA.token),
+            regA.completeCancellation("ep-ov", opId = rejStartA.opId, expectedToken = lateA.token),
+        )
+        assertFalse(regA.hasRecord("ep-ov"))
+
+        // Order B: reject finishes -> terminal arrives -> disconnect finishes.
+        val regB = EndpointLifecycleRegistry()
+        val dcStartB = regB.beginCancellation("ep-ov") as EndpointLifecycleRegistry.CancellationStart.Armed
+        val lateB = regB.onInitiated("ep-ov") as EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation
+        val rejStartB = regB.beginCancellation("ep-ov", expectedToken = lateB.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.CancellationsStillInFlight(lateB.token, 1),
+            regB.completeCancellation("ep-ov", opId = rejStartB.opId, expectedToken = lateB.token),
+        )
+        assertEquals(lateB.token, regB.onTerminal("ep-ov"))
+        assertTrue(regB.hasRecord("ep-ov"))
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.Retired(lateB.token),
+            regB.completeCancellation("ep-ov", opId = dcStartB.opId),
+        )
+        assertFalse(regB.hasRecord("ep-ov"))
+    }
+
+    // Task 3.3I.8 Test 13: Stale cancellation targeting a retired lifecycle through the REAL adapter
+    // cancellation helpers does NOT recreate a registry record and does NOT invoke Play services.
+    @Test
+    fun adapterCancellationHelpers_staleOrMismatchedToken_neverRecreatesOrHarmsNewAttempt() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        val first = registry.onInitiated("ep-path") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertEquals(first.token, registry.onTerminal("ep-path"))
+        assertFalse(registry.hasRecord("ep-path"))
+
+        var rejectInvocations = 0
+        var disconnectInvocations = 0
+
+        val rejectResult = executeRejectWithRegistry(
+            registry = registry,
+            peerId = "ep-path",
+            expectedAttemptToken = first.token,
+            invokeReject = { rejectInvocations++ },
+        )
+        assertTrue(rejectResult.isSuccess)
+        assertEquals(0, rejectInvocations)
+        assertFalse(registry.hasRecord("ep-path"))
+
+        executeDisconnectWithRegistry(
+            registry = registry,
+            peerId = "ep-path",
+            expectedAttemptToken = first.token,
+            invokeDisconnect = { disconnectInvocations++ },
+        )
+        assertEquals(0, disconnectInvocations)
+        assertFalse(registry.hasRecord("ep-path"))
+
+        // Start a brand-new lifecycle (token 2): stale cancel with token 1 MUST fail without touching token 2.
+        val second = registry.onInitiated("ep-path") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertTrue(second.token > first.token)
+
+        val mismatchReject = executeRejectWithRegistry(
+            registry = registry,
+            peerId = "ep-path",
+            expectedAttemptToken = first.token,
+            invokeReject = { rejectInvocations++ },
+        )
+        assertTrue(mismatchReject.isFailure)
+        assertEquals(0, rejectInvocations)
+        assertEquals(second.token, registry.observedToken("ep-path"))
+
+        var mismatchThrew = false
+        try {
+            executeDisconnectWithRegistry(
+                registry = registry,
+                peerId = "ep-path",
+                expectedAttemptToken = first.token,
+                invokeDisconnect = { disconnectInvocations++ },
+            )
+        } catch (_: IllegalStateException) {
+            mismatchThrew = true
+        }
+        assertTrue(mismatchThrew)
+        assertEquals(0, disconnectInvocations)
+        assertEquals(second.token, registry.observedToken("ep-path"))
     }
 
     @Test

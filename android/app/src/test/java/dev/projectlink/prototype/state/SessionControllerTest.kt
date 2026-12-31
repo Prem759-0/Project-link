@@ -290,11 +290,14 @@ class SessionControllerTest {
         assertEquals(30L, controller.state.value.lastPongRoundTripMs)
     }
 
-    // Task 3.3I.4 Endpoint Test 5: Pre-initiation cancelled request releases quarantine without requiring onDisconnected.
+    // Task 3.3I.8 Tests 1, 2, 9: PRE_INITIATION_CANCEL RPC succeeding with null token observations
+    // before and after MUST retain a PRE_INITIATION_DRAIN_UNPROVEN tombstone until close/release,
+    // blocking same-peer reconnect while leaving other endpoints independent.
     @Test
-    fun preInitiationCancelledRequest_releasesQuarantineWithoutOnDisconnected() = runTest(dispatcher) {
+    fun preInitiationCancelledRequest_retainsTombstoneUntilCloseAndBlocksReuse() = runTest(dispatcher) {
         val transport = TrackingFakeTransport()
         val controller = createController(transport)
+        val vm = PrototypeViewModel(sessionController = controller)
         runCurrent()
 
         controller.startDiscovery()
@@ -306,12 +309,137 @@ class SessionControllerTest {
         controller.disconnect()
         runCurrent()
 
-        // No onDisconnected is emitted by Nearby for pre-initiation cancellation; quarantine clears cleanly.
+        // Both pre-RPC and post-RPC observedAttemptToken were null -> tombstone MUST remain!
         assertEquals(listOf("ep-pre"), transport.disconnectedPeers)
-        assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-pre"))
         assertTrue(
-            controller.state.value.sessionLog.any { it.message.contains("no onDisconnected callback expected", ignoreCase = true) }
+            controller.state.value.sessionLog.any { it.message.contains("PRE_INITIATION_DRAIN_UNPROVEN") }
         )
+        assertEquals(PrototypeScreen.DISCOVERY, vm.uiState.value.screen)
+        assertNull(vm.uiState.value.pendingAuthentication)
+
+        // Same-peer reconnect MUST NOT call requestConnection.
+        controller.connectToPeer(DiscoveredPeer("ep-pre", "LINK-Temp-PRE"))
+        runCurrent()
+        assertEquals(1, transport.requestConnectionCalls)
+        assertTrue(controller.state.value.errorMessage?.contains("drainage is unproven", ignoreCase = true) == true)
+
+        // Different endpoint operates independently.
+        controller.connectToPeer(DiscoveredPeer("ep-other", "LINK-Temp-OTH"))
+        runCurrent()
+        assertEquals(2, transport.requestConnectionCalls)
+        assertEquals("ep-other", controller.state.value.requestingPeerId)
+
+        // If no delayed callback ever arrives, tombstone persists until close/release.
+        controller.close()
+        runCurrent()
+        assertTrue(controller.state.value.isClosed)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.isEmpty())
+        assertEquals(1, transport.releaseCalls)
+    }
+
+    // Task 3.3I.8 Tests 3–7, 8, 10: Delayed ConnectionInitiated arriving AFTER pre-initiation RPC
+    // completion upgrades the tombstone to POST_INITIATION_CANCEL, rejects explicitly, never shows
+    // auth UI or permits acceptance, and releases only after BOTH reject RPC success AND matching
+    // terminal callback (both completion orders tested).
+    @Test
+    fun delayedInitiationAfterPreInitiationTombstone_upgradesRejectsAndRequiresBothSignals() = runTest(dispatcher) {
+        // Order A: reject RPC completes first, then matching terminal callback.
+        val rejectGateA = CompletableDeferred<Result<Unit>>()
+        val transportA = TrackingFakeTransport(rejectGateProvider = { rejectGateA })
+        val controllerA = createController(transportA)
+        val vmA = PrototypeViewModel(sessionController = controllerA)
+        runCurrent()
+
+        controllerA.startDiscovery()
+        runCurrent()
+        controllerA.connectToPeer(DiscoveredPeer("ep-d1", "LINK-Temp-D1"))
+        runCurrent()
+        controllerA.disconnect()
+        runCurrent()
+        assertTrue(controllerA.state.value.pendingCleanupPeerIds.contains("ep-d1"))
+
+        // Delayed initiation arrives AFTER the pre-initiation RPC already succeeded.
+        transportA.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-d1", "LINK-Temp-D1", "1199", isIncoming = false, attemptToken = 50L)
+            )
+        )
+        runCurrent()
+
+        assertEquals(listOf("ep-d1"), transportA.rejectedPeers)
+        assertNull(controllerA.state.value.pendingAuthentication)
+        assertNull(vmA.uiState.value.pendingAuthentication)
+        assertTrue(vmA.uiState.value.screen != PrototypeScreen.AUTHENTICATION)
+        assertFalse(controllerA.state.value.localAcceptedAuth)
+        assertTrue(controllerA.state.value.pendingCleanupPeerIds.contains("ep-d1"))
+
+        // Reject RPC succeeds first -> MUST stay quarantined awaiting terminal callback.
+        rejectGateA.complete(Result.success(Unit))
+        runCurrent()
+        assertTrue(controllerA.state.value.pendingCleanupPeerIds.contains("ep-d1"))
+
+        // Matching terminal callback completes second -> quarantine released!
+        transportA.emit(TransportEvent.ConnectionRejected("ep-d1", "rejected", attemptToken = 50L))
+        runCurrent()
+        assertFalse(controllerA.state.value.pendingCleanupPeerIds.contains("ep-d1"))
+
+        // Order B: matching terminal callback arrives first, then reject RPC succeeds.
+        val rejectGateB = CompletableDeferred<Result<Unit>>()
+        val transportB = TrackingFakeTransport(rejectGateProvider = { rejectGateB })
+        val controllerB = createController(transportB)
+        runCurrent()
+
+        controllerB.startDiscovery()
+        runCurrent()
+        controllerB.connectToPeer(DiscoveredPeer("ep-d2", "LINK-Temp-D2"))
+        runCurrent()
+        controllerB.disconnect()
+        runCurrent()
+        transportB.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-d2", "LINK-Temp-D2", "2299", isIncoming = false, attemptToken = 60L)
+            )
+        )
+        runCurrent()
+
+        transportB.emit(TransportEvent.ConnectionRejected("ep-d2", "rejected", attemptToken = 60L))
+        runCurrent()
+        assertTrue(controllerB.state.value.pendingCleanupPeerIds.contains("ep-d2"))
+
+        rejectGateB.complete(Result.success(Unit))
+        runCurrent()
+        assertFalse(controllerB.state.value.pendingCleanupPeerIds.contains("ep-d2"))
+
+        // Order C: terminal callback arrives first, then reject RPC fails -> remains FAILED!
+        val rejectGateC = CompletableDeferred<Result<Unit>>()
+        val transportC = TrackingFakeTransport(rejectGateProvider = { rejectGateC })
+        val controllerC = createController(transportC)
+        runCurrent()
+
+        controllerC.startDiscovery()
+        runCurrent()
+        controllerC.connectToPeer(DiscoveredPeer("ep-d3", "LINK-Temp-D3"))
+        runCurrent()
+        controllerC.disconnect()
+        runCurrent()
+        transportC.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-d3", "LINK-Temp-D3", "3399", isIncoming = false, attemptToken = 70L)
+            )
+        )
+        runCurrent()
+        transportC.emit(TransportEvent.ConnectionRejected("ep-d3", "rejected", attemptToken = 70L))
+        runCurrent()
+        rejectGateC.complete(Result.failure(IllegalStateException("reject failed")))
+        runCurrent()
+        assertTrue(controllerC.state.value.pendingCleanupPeerIds.contains("ep-d3"))
+        assertTrue(controllerC.state.value.errorMessage?.contains("cleanup failed", ignoreCase = true) == true)
+
+        controllerA.close()
+        controllerB.close()
+        controllerC.close()
+        runCurrent()
     }
 
     // Task 3.3I.4 Endpoint Test 6, 7, 8: rejectConnection Task completion before ConnectionResult does NOT
@@ -1081,9 +1209,9 @@ class SessionControllerTest {
                 return Result.success(Unit)
             }
             override suspend fun acceptConnection(peerId: String) = Result.success(Unit)
-            override suspend fun rejectConnection(peerId: String) = Result.success(Unit)
+            override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?) = Result.success(Unit)
             override suspend fun sendBytes(peerId: String, bytes: ByteArray) = Result.success(1L)
-            override suspend fun disconnectFromPeer(peerId: String) = Unit
+            override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) = Unit
             override fun release() = Unit
         }
         assertFalse(defaultReadinessTransport.isEventCollectorReady.value)
@@ -1385,7 +1513,7 @@ class SessionControllerTest {
             val gate = acceptGateProvider?.invoke()
             return gate?.await() ?: Result.success(Unit)
         }
-        override suspend fun rejectConnection(peerId: String): Result<Unit> {
+        override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?): Result<Unit> {
             rejectedPeers.add(peerId)
             val gate = rejectGateProvider?.invoke()
             return gate?.await() ?: Result.success(Unit)
@@ -1394,7 +1522,7 @@ class SessionControllerTest {
             sentPayloads.add(bytes)
             return Result.success(sentPayloads.size.toLong())
         }
-        override suspend fun disconnectFromPeer(peerId: String) {
+        override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) {
             disconnectedPeers.add(peerId)
             disconnectGateProvider?.invoke()?.await()
             if (throwOnDisconnect) throw IllegalStateException("disconnect RPC failed")
