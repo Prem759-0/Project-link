@@ -43,7 +43,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
@@ -86,16 +85,12 @@ internal suspend fun <T> awaitTaskOutcome(
 /**
  * Bounded, fail-closed retained emitter for critical transport control/lifecycle events.
  *
- * Uses a bounded [Channel] (single-consumer retained queue) rather than a `replay = 0`
- * `MutableSharedFlow`, because `MutableSharedFlow.tryEmit()` drops events and returns `true`
- * when no collector has subscribed yet.
+ * Single-consumer contract: backed by a bounded [Channel] (`receiveAsFlow()`), so events emitted
+ * before the single transport collector subscribes are retained in FIFO order up to [capacity]
+ * rather than dropped by a `replay = 0` `MutableSharedFlow`.
  *
- * Guarantees:
- * - Events emitted before subscription are retained up to [capacity] in FIFO order.
- * - Never silently evicts older critical events.
- * - If the buffer is full when [emit] is called, latches a sticky [overflowError] message so
- *   `SessionController` halts safely instead of silently diverging.
- * - Exposes explicit [isCollectorReady] state while the single consumer is subscribed.
+ * Overflow contract: never silently evicts older critical events; exceeding [capacity] latches a
+ * sticky [overflowError] so `SessionController` halts safely.
  */
 internal class BoundedControlEventEmitter<T>(
     capacity: Int,
@@ -138,6 +133,160 @@ internal class BoundedControlEventEmitter<T>(
 }
 
 /**
+ * Synchronized per-endpoint lifecycle registry and atomic cancellation barrier.
+ *
+ * Coordinates `onConnectionInitiated`, `onConnectionResult`, `onDisconnected`, and cancellation
+ * calls (`disconnectFromEndpoint` / `rejectConnection`) strictly in memory — the lock is never
+ * held across Play services RPCs, channel emissions, or callbacks, preventing deadlocks.
+ *
+ * Platform limitation: Google Nearby Connections `ConnectionLifecycleCallback` supplies only
+ * `endpointId` (no opaque per-attempt handle). This registry guarantees coherent in-adapter token
+ * ownership and an atomic cancellation barrier between adapter callbacks and cancel RPCs, but
+ * cannot prove that every platform-queued callback has already drained. Ambiguous or conflicting
+ * lifecycles fail closed as [EndpointLifecyclePhase.AMBIGUOUS_BLOCKED] until [clear] on release.
+ */
+internal class EndpointLifecycleRegistry {
+
+    enum class EndpointLifecyclePhase {
+        INITIATED,
+        CONNECTED,
+        CANCELLING,
+        AMBIGUOUS_BLOCKED,
+    }
+
+    data class LifecycleRecord(
+        val token: Long,
+        val phase: EndpointLifecyclePhase,
+        val cancellationActive: Boolean = false,
+    )
+
+    sealed interface InitiationDecision {
+        data class Accepted(val token: Long) : InitiationDecision
+        data class Duplicate(val token: Long) : InitiationDecision
+        data class ObservedDuringCancellation(val token: Long) : InitiationDecision
+        data class Ambiguous(val token: Long, val reason: String) : InitiationDecision
+    }
+
+    sealed interface ConnectedDecision {
+        data class Matched(val token: Long) : ConnectedDecision
+        data class CancelledOrAmbiguous(val token: Long) : ConnectedDecision
+        data object Untracked : ConnectedDecision
+    }
+
+    sealed interface PreInitCancelOutcome {
+        data object ClearedWithoutInitiation : PreInitCancelOutcome
+        data class InitiationObserved(val token: Long) : PreInitCancelOutcome
+        data class Ambiguous(val token: Long) : PreInitCancelOutcome
+    }
+
+    private val lock = Any()
+    private val records = HashMap<String, LifecycleRecord>()
+    private var nextToken: Long = 1L
+
+    fun onInitiated(endpointId: String): InitiationDecision = synchronized(lock) {
+        val existing = records[endpointId]
+        when {
+            existing == null -> {
+                val token = nextToken++
+                records[endpointId] = LifecycleRecord(
+                    token = token,
+                    phase = EndpointLifecyclePhase.INITIATED,
+                )
+                InitiationDecision.Accepted(token)
+            }
+            existing.phase == EndpointLifecyclePhase.INITIATED && !existing.cancellationActive -> {
+                InitiationDecision.Duplicate(existing.token)
+            }
+            existing.phase == EndpointLifecyclePhase.CANCELLING -> {
+                val token = if (existing.token > 0L) existing.token else nextToken++
+                records[endpointId] = existing.copy(
+                    token = token,
+                    phase = EndpointLifecyclePhase.CANCELLING,
+                    cancellationActive = true,
+                )
+                InitiationDecision.ObservedDuringCancellation(token)
+            }
+            else -> {
+                records[endpointId] = existing.copy(
+                    phase = EndpointLifecyclePhase.AMBIGUOUS_BLOCKED,
+                    cancellationActive = true,
+                )
+                InitiationDecision.Ambiguous(
+                    token = existing.token,
+                    reason = "Conflicting initiation while endpoint lifecycle is ${existing.phase}.",
+                )
+            }
+        }
+    }
+
+    fun beginCancellation(endpointId: String): Long? = synchronized(lock) {
+        val existing = records[endpointId]
+        if (existing == null) {
+            records[endpointId] = LifecycleRecord(
+                token = 0L,
+                phase = EndpointLifecyclePhase.CANCELLING,
+                cancellationActive = true,
+            )
+            return null
+        }
+        if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
+            return existing.token.takeIf { it > 0L }
+        }
+        records[endpointId] = existing.copy(
+            phase = EndpointLifecyclePhase.CANCELLING,
+            cancellationActive = true,
+        )
+        return existing.token.takeIf { it > 0L }
+    }
+
+    fun completePreInitiationCancelIfUnobserved(endpointId: String): PreInitCancelOutcome = synchronized(lock) {
+        val existing = records[endpointId] ?: return PreInitCancelOutcome.ClearedWithoutInitiation
+        return when {
+            existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED ->
+                PreInitCancelOutcome.Ambiguous(existing.token)
+            existing.token == 0L && existing.phase == EndpointLifecyclePhase.CANCELLING -> {
+                records.remove(endpointId)
+                PreInitCancelOutcome.ClearedWithoutInitiation
+            }
+            else -> PreInitCancelOutcome.InitiationObserved(existing.token)
+        }
+    }
+
+    fun onConnected(endpointId: String): ConnectedDecision = synchronized(lock) {
+        val existing = records[endpointId] ?: return ConnectedDecision.Untracked
+        return when {
+            existing.phase == EndpointLifecyclePhase.INITIATED && !existing.cancellationActive -> {
+                records[endpointId] = existing.copy(phase = EndpointLifecyclePhase.CONNECTED)
+                ConnectedDecision.Matched(existing.token)
+            }
+            existing.token > 0L -> ConnectedDecision.CancelledOrAmbiguous(existing.token)
+            else -> ConnectedDecision.Untracked
+        }
+    }
+
+    fun onTerminal(endpointId: String): Long? = synchronized(lock) {
+        val existing = records[endpointId] ?: return null
+        if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
+            return existing.token.takeIf { it > 0L }
+        }
+        records.remove(endpointId)
+        return existing.token.takeIf { it > 0L }
+    }
+
+    fun observedToken(endpointId: String): Long? = synchronized(lock) {
+        records[endpointId]?.token?.takeIf { it > 0L }
+    }
+
+    fun isAmbiguous(endpointId: String): Boolean = synchronized(lock) {
+        records[endpointId]?.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED
+    }
+
+    fun clear() = synchronized(lock) {
+        records.clear()
+    }
+}
+
+/**
  * Google Play Services Nearby Connections adapter using [Strategy.P2P_POINT_TO_POINT].
  *
  * Security & lifecycle boundaries:
@@ -150,19 +299,9 @@ internal class BoundedControlEventEmitter<T>(
  *
  * Callback provenance limitation:
  * - Google Nearby Connections `ConnectionLifecycleCallback` supplies only `endpointId` (no
- *   caller-supplied attempt handle). `activeAttemptTokens` assigns monotonic tokens on
- *   `onConnectionInitiated` and looks up the current token by `endpointId` on `onConnectionResult`
- *   and `onDisconnected`. This is NOT guaranteed wire-level per-callback provenance if Play
- *   services ever delivered overlapping callbacks for the same `endpointId`. `SessionController`
- *   therefore enforces conservative endpoint quarantine until terminal lifecycle confirmation.
- * - `onEndpointIdRotation(String)` applies to advertising endpoint ID rotation and does not
- *   provide per-attempt correlation provenance; standard non-rotating advertising is used here.
- *
- * Overload isolation:
- * - Critical control/lifecycle events go through [BoundedControlEventEmitter] (never `DROP_OLDEST`;
- *   latches sticky [controlOverflowError] if saturated).
- * - Payload events go through a separate `DROP_LATEST` buffer so high-rate BYTES payloads cannot
- *   crowd or evict control/lifecycle events.
+ *   caller-supplied attempt handle). [EndpointLifecycleRegistry] coordinates adapter-observed
+ *   tokens and an atomic cancellation barrier, but cannot guarantee wire-level per-callback
+ *   provenance or prove every platform-queued callback has drained.
  */
 class NearbyConnectionsAdapter(
     context: Context,
@@ -192,12 +331,11 @@ class NearbyConnectionsAdapter(
     override val isEventCollectorReady: StateFlow<Boolean> = controlEmitter.isCollectorReady
 
     private val knownEndpointNames = ConcurrentHashMap<String, String>()
-    private val activeAttemptTokens = ConcurrentHashMap<String, Long>()
-    private val nextAttemptToken = AtomicLong(1L)
-
-    override fun observedAttemptToken(peerId: String): Long? = activeAttemptTokens[peerId]
+    private val lifecycleRegistry = EndpointLifecycleRegistry()
 
     private val strategy: Strategy = Strategy.P2P_POINT_TO_POINT
+
+    override fun observedAttemptToken(peerId: String): Long? = lifecycleRegistry.observedToken(peerId)
 
     private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
@@ -290,11 +428,23 @@ class NearbyConnectionsAdapter(
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
             if (released.get()) return
             knownEndpointNames[endpointId] = connectionInfo.endpointName
-            // Keep existing token if a duplicate initiation arrives before terminal result/disconnect.
-            val token = activeAttemptTokens.computeIfAbsent(endpointId) {
-                nextAttemptToken.getAndIncrement()
+            val decision = lifecycleRegistry.onInitiated(endpointId)
+            val token = when (decision) {
+                is EndpointLifecycleRegistry.InitiationDecision.Accepted -> decision.token
+                is EndpointLifecycleRegistry.InitiationDecision.Duplicate -> decision.token
+                is EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation -> decision.token
+                is EndpointLifecycleRegistry.InitiationDecision.Ambiguous -> {
+                    controlEmitter.emit(
+                        TransportEvent.ErrorOccurred(
+                            "Ambiguous endpoint lifecycle for temporary peer: ${decision.reason}"
+                        ),
+                        label = "AmbiguousEndpointLifecycle",
+                    )
+                    decision.token
+                }
             }
-            // Never auto-accept. Emit authenticationDigits so both users must compare and decide.
+            // Never auto-accept. Emit authenticationDigits so SessionController can enforce
+            // quarantine upgrade/rejection or mutual confirmation.
             controlEmitter.emit(
                 TransportEvent.ConnectionInitiated(
                     PendingAuthentication(
@@ -315,7 +465,11 @@ class NearbyConnectionsAdapter(
             val code = result.status.statusCode
             when (code) {
                 ConnectionsStatusCodes.STATUS_OK -> {
-                    val token = activeAttemptTokens[endpointId]
+                    val token = when (val decision = lifecycleRegistry.onConnected(endpointId)) {
+                        is EndpointLifecycleRegistry.ConnectedDecision.Matched -> decision.token
+                        is EndpointLifecycleRegistry.ConnectedDecision.CancelledOrAmbiguous -> decision.token
+                        EndpointLifecycleRegistry.ConnectedDecision.Untracked -> null
+                    }
                     controlEmitter.emit(
                         TransportEvent.ConnectionEstablished(
                             peer = ConnectedPeer(
@@ -329,7 +483,7 @@ class NearbyConnectionsAdapter(
                 }
                 ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
                     knownEndpointNames.remove(endpointId)
-                    val token = activeAttemptTokens.remove(endpointId)
+                    val token = lifecycleRegistry.onTerminal(endpointId)
                     controlEmitter.emit(
                         TransportEvent.ConnectionRejected(
                             peerId = endpointId,
@@ -341,7 +495,7 @@ class NearbyConnectionsAdapter(
                 }
                 else -> {
                     knownEndpointNames.remove(endpointId)
-                    val token = activeAttemptTokens.remove(endpointId)
+                    val token = lifecycleRegistry.onTerminal(endpointId)
                     val label = ConnectionsStatusCodes.getStatusCodeString(code)
                     controlEmitter.emit(
                         TransportEvent.ConnectionFailed(
@@ -358,7 +512,7 @@ class NearbyConnectionsAdapter(
         override fun onDisconnected(endpointId: String) {
             if (released.get()) return
             knownEndpointNames.remove(endpointId)
-            val token = activeAttemptTokens.remove(endpointId)
+            val token = lifecycleRegistry.onTerminal(endpointId)
             controlEmitter.emit(
                 TransportEvent.Disconnected(
                     peerId = endpointId,
@@ -472,6 +626,7 @@ class NearbyConnectionsAdapter(
 
     override suspend fun rejectConnection(peerId: String): Result<Unit> {
         if (released.get()) return releasedFailure()
+        lifecycleRegistry.beginCancellation(peerId)
         return runTransportCatching {
             connectionsClient
                 .rejectConnection(peerId)
@@ -498,8 +653,19 @@ class NearbyConnectionsAdapter(
 
     override suspend fun disconnectFromPeer(peerId: String) {
         if (released.get()) return
-        runTransportUnit { connectionsClient.disconnectFromEndpoint(peerId) }
-        knownEndpointNames.remove(peerId)
+        val observedBefore = lifecycleRegistry.beginCancellation(peerId)
+        var succeeded = false
+        try {
+            connectionsClient.disconnectFromEndpoint(peerId)
+            succeeded = true
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } finally {
+            if (succeeded && observedBefore == null) {
+                lifecycleRegistry.completePreInitiationCancelIfUnobserved(peerId)
+            }
+            knownEndpointNames.remove(peerId)
+        }
     }
 
     override fun release() {
@@ -509,7 +675,7 @@ class NearbyConnectionsAdapter(
         runCatching { connectionsClient.stopDiscovery() }
         runCatching { connectionsClient.stopAllEndpoints() }
         knownEndpointNames.clear()
-        activeAttemptTokens.clear()
+        lifecycleRegistry.clear()
     }
 
     private fun <T> releasedFailure(): Result<T> =

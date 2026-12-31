@@ -334,14 +334,16 @@ class SessionControllerTest {
         // Task completed successfully, but terminal ConnectionRejected has NOT arrived yet!
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-rej"))
 
-        // Reuse of ep-rej MUST stay blocked.
+        // Duplicate initiation for the already-quarantined attempt (same token 5) stays blocked
+        // without issuing a second overlapping reject RPC.
         transport.emit(
             TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-rej", "LINK-Temp-REJ2", "4004", isIncoming = true, attemptToken = 6L)
+                PendingAuthentication("ep-rej", "LINK-Temp-REJ", "3003", isIncoming = true, attemptToken = 5L)
             )
         )
         runCurrent()
         assertNull(controller.state.value.pendingAuthentication)
+        assertEquals(listOf("ep-rej"), transport.rejectedPeers)
 
         // Different endpoint ID can proceed independently!
         transport.emit(
@@ -839,10 +841,10 @@ class SessionControllerTest {
         // Peer A stays completely unaffected.
         assertEquals("ep-a", controller.state.value.connectedPeer?.peerId)
 
-        // Reuse of Peer B is blocked until terminal callback arrives.
+        // Duplicate initiation for Peer B (same token 20) stays blocked without a duplicate reject RPC.
         transport.emit(
             TransportEvent.ConnectionInitiated(
-                PendingAuthentication("ep-b", "LINK-Temp-B2", "3333", isIncoming = true, attemptToken = 21L)
+                PendingAuthentication("ep-b", "LINK-Temp-B", "2222", isIncoming = true, attemptToken = 20L)
             )
         )
         runCurrent()
@@ -956,6 +958,157 @@ class SessionControllerTest {
         assertEquals(1, transport.startDiscoveryCalls)
         assertTrue(controller.state.value.isAdvertising)
         assertTrue(controller.state.value.isDiscovering)
+    }
+
+    // Task 3.3I.6 Tests 1–7: Late ConnectionInitiated during pending PRE_INITIATION_CANCEL upgrades
+    // cleanup to POST_INITIATION_CANCEL, explicitly rejects, never shows auth UI, ignores old cancel
+    // RPC completion, and stays quarantined until matching terminal callback.
+    @Test
+    fun lateConnectionInitiatedDuringPreInitiationCancel_upgradesAndRejectsExplicitly() = runTest(dispatcher) {
+        val disconnectGate = CompletableDeferred<Unit>()
+        val transport = TrackingFakeTransport(disconnectGateProvider = { disconnectGate })
+        val controller = createController(transport)
+        runCurrent()
+
+        controller.startDiscovery()
+        runCurrent()
+        controller.connectToPeer(DiscoveredPeer("ep-late-init", "LINK-Temp-LI"))
+        runCurrent()
+
+        // Start PRE_INITIATION_CANCEL (disconnectFromEndpoint suspended on disconnectGate).
+        controller.disconnect()
+        runCurrent()
+        assertEquals(listOf("ep-late-init"), transport.disconnectedPeers)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-late-init"))
+
+        // Late ConnectionInitiated (token 91) arrives while PRE_INITIATION_CANCEL is pending!
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-late-init", "LINK-Temp-LI", "9191", isIncoming = false, attemptToken = 91L)
+            )
+        )
+        runCurrent()
+
+        // MUST upgrade, reject explicitly, NEVER show auth UI, and stay quarantined.
+        assertEquals(listOf("ep-late-init"), transport.rejectedPeers)
+        assertNull(controller.state.value.pendingAuthentication)
+        assertFalse(controller.state.value.localAcceptedAuth)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-late-init"))
+        assertTrue(
+            controller.state.value.sessionLog.any {
+                it.message.contains("upgraded to POST_INITIATION_CANCEL") && it.message.contains("token=91")
+            }
+        )
+
+        // Old PRE_INITIATION_CANCEL disconnect RPC finishes -> MUST NOT release upgraded quarantine!
+        disconnectGate.complete(Unit)
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-late-init"))
+
+        // Same-peer reconnect stays blocked until matching terminal callback.
+        controller.connectToPeer(DiscoveredPeer("ep-late-init", "LINK-Temp-LI"))
+        runCurrent()
+        assertEquals(1, transport.requestConnectionCalls)
+
+        // Stale terminal callback (wrong token) does NOT clear quarantine.
+        transport.emit(TransportEvent.ConnectionRejected("ep-late-init", "stale", attemptToken = 90L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-late-init"))
+
+        // Matching terminal callback (token 91) releases quarantine cleanly.
+        transport.emit(TransportEvent.ConnectionRejected("ep-late-init", "rejected", attemptToken = 91L))
+        runCurrent()
+        assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-late-init"))
+    }
+
+    // Task 3.3I.6 Test 16: Conflicting initiation token during quarantine fails closed as AMBIGUOUS_BLOCKED.
+    @Test
+    fun conflictingInitiationTokenDuringQuarantine_marksAmbiguousBlockedFailClosed() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-amb", "LINK-Temp-AMB", "1111", isIncoming = true, attemptToken = 10L)
+            )
+        )
+        runCurrent()
+        controller.rejectPendingAuthentication()
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb"))
+
+        // Conflicting token 11 arrives while token 10 cleanup is unresolved -> AMBIGUOUS_BLOCKED!
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-amb", "LINK-Temp-AMB2", "2222", isIncoming = true, attemptToken = 11L)
+            )
+        )
+        runCurrent()
+        assertNull(controller.state.value.pendingAuthentication)
+        assertTrue(controller.state.value.errorMessage?.contains("AMBIGUOUS_BLOCKED") == true)
+
+        // Even terminal callback for token 10 MUST NOT clear an AMBIGUOUS_BLOCKED endpoint.
+        transport.emit(TransportEvent.ConnectionRejected("ep-amb", "old rejected", attemptToken = 10L))
+        runCurrent()
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb"))
+    }
+
+    // Task 3.3I.6 Test 18: A transport that does NOT override isEventCollectorReady inherits false
+    // and cannot start advertising, discovery, or connecting.
+    @Test
+    fun transportWithoutExplicitReadiness_inheritsFailSafeFalseAndBlocksOperations() = runTest(dispatcher) {
+        val defaultReadinessTransport = object : LocalTransport {
+            override val transportLabel: String = "Default Readiness Transport"
+            private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 8)
+            override val events: Flow<TransportEvent> = _events
+            var startAdvCalls = 0
+            var startDiscCalls = 0
+            var connectCalls = 0
+            override fun checkAvailability(): TransportAvailability = TransportAvailability.Available
+            override suspend fun startAdvertising(localDisplayName: String, serviceId: String): Result<Unit> {
+                startAdvCalls++
+                return Result.success(Unit)
+            }
+            override suspend fun stopAdvertising() = Unit
+            override suspend fun startDiscovery(serviceId: String): Result<Unit> {
+                startDiscCalls++
+                return Result.success(Unit)
+            }
+            override suspend fun stopDiscovery() = Unit
+            override suspend fun requestConnection(localDisplayName: String, peerId: String): Result<Unit> {
+                connectCalls++
+                return Result.success(Unit)
+            }
+            override suspend fun acceptConnection(peerId: String) = Result.success(Unit)
+            override suspend fun rejectConnection(peerId: String) = Result.success(Unit)
+            override suspend fun sendBytes(peerId: String, bytes: ByteArray) = Result.success(1L)
+            override suspend fun disconnectFromPeer(peerId: String) = Unit
+            override fun release() = Unit
+        }
+        assertFalse(defaultReadinessTransport.isEventCollectorReady.value)
+
+        val controller = SessionController(
+            transport = defaultReadinessTransport,
+            serviceId = "dev.projectlink.test",
+            localDisplayName = "LINK-Temp-SAFE",
+            dispatcher = dispatcher,
+        )
+        runCurrent()
+
+        controller.startAdvertising()
+        controller.startDiscovery()
+        controller.connectToPeer(DiscoveredPeer("ep-x", "LINK-Temp-X"))
+        runCurrent()
+
+        assertEquals(0, defaultReadinessTransport.startAdvCalls)
+        assertEquals(0, defaultReadinessTransport.startDiscCalls)
+        assertEquals(0, defaultReadinessTransport.connectCalls)
+        assertFalse(controller.state.value.isAdvertising)
+        assertFalse(controller.state.value.isDiscovering)
+
+        controller.close()
+        runCurrent()
     }
 
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(

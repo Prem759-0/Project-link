@@ -122,6 +122,7 @@ class SessionController(
         AWAITING_RPC_AND_CALLBACK,
         AWAITING_LIFECYCLE_CALLBACK,
         FAILED,
+        AMBIGUOUS_BLOCKED,
     }
 
     private data class EndpointCleanup(
@@ -805,6 +806,8 @@ class SessionController(
                 val cleanup = cleaningUpEndpoints[command.peer.id]
                 if (cleanup != null) {
                     val message = when (cleanup.state) {
+                        CleanupState.AMBIGUOUS_BLOCKED ->
+                            "Endpoint lifecycle became ambiguous; blocked until controller closure."
                         CleanupState.FAILED -> "Endpoint cleanup failed earlier; refusing unsafe reuse."
                         CleanupState.AWAITING_LIFECYCLE_CALLBACK ->
                             "Awaiting terminal disconnect/reject confirmation before reusing this device."
@@ -1002,6 +1005,9 @@ class SessionController(
                     return
                 }
                 val existing = cleaningUpEndpoints[command.peerId] ?: return
+                if (existing.state == CleanupState.AMBIGUOUS_BLOCKED) {
+                    return
+                }
                 command.result.fold(
                     onSuccess = {
                         when (existing.reason) {
@@ -1039,9 +1045,21 @@ class SessionController(
                             CleanupReason.PENDING_AUTH_REJECT,
                             CleanupReason.POST_INITIATION_CANCEL,
                             -> {
+                                val observedAfter = command.observedTokenAfterRpc
+                                if (existing.attemptToken != null &&
+                                    observedAfter != null &&
+                                    observedAfter != existing.attemptToken
+                                ) {
+                                    markCleanupAmbiguous(
+                                        peerId = command.peerId,
+                                        existing = existing,
+                                        message = "Conflicting lifecycle token observed after cleanup RPC (${observedAfter} vs ${existing.attemptToken}); endpoint blocked until closure.",
+                                    )
+                                    return@fold
+                                }
                                 // Do NOT clear quarantine on RPC return alone; keep awaiting the
                                 // terminal ConnectionLifecycleCallback event.
-                                val updatedToken = existing.attemptToken ?: command.observedTokenAfterRpc
+                                val updatedToken = existing.attemptToken ?: observedAfter
                                 cleaningUpEndpoints[command.peerId] = existing.copy(
                                     attemptToken = updatedToken,
                                     state = CleanupState.AWAITING_LIFECYCLE_CALLBACK,
@@ -1644,6 +1662,81 @@ class SessionController(
         }
     }
 
+    private fun handleConnectionInitiatedDuringQuarantine(
+        auth: PendingAuthentication,
+        cleanup: EndpointCleanup,
+    ) {
+        when {
+            cleanup.state == CleanupState.AMBIGUOUS_BLOCKED -> {
+                _state.update { state ->
+                    appendLog(
+                        state,
+                        "Ignored initiation for AMBIGUOUS_BLOCKED endpoint (token=${auth.attemptToken}).",
+                    )
+                }
+            }
+            cleanup.reason == CleanupReason.PRE_INITIATION_CANCEL -> {
+                // Upgrade PRE_INITIATION_CANCEL -> POST_INITIATION_CANCEL with a new cleanupId so
+                // any older cancel RPC completion can never release this upgraded quarantine, and
+                // explicitly reject the late initiated request without ever showing auth UI.
+                val upgradedCleanupId = nextCleanupId++
+                cleanupIdsByPeer[auth.peerId] = upgradedCleanupId
+                cleaningUpEndpoints[auth.peerId] = EndpointCleanup(
+                    peerId = auth.peerId,
+                    attemptToken = auth.attemptToken,
+                    reason = CleanupReason.POST_INITIATION_CANCEL,
+                    state = CleanupState.AWAITING_RPC_AND_CALLBACK,
+                )
+                _state.update { state ->
+                    appendLog(
+                        state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        "Late initiation arrived during pre-initiation cancel (token=${auth.attemptToken}); upgraded to POST_INITIATION_CANCEL and rejecting explicitly.",
+                    )
+                }
+                launchTransportCall {
+                    val result = runTransportCatching { transport.rejectConnection(auth.peerId) }
+                        .fold(onSuccess = { it }, onFailure = { Result.failure(it) })
+                    if (!closeRequested.get()) {
+                        enqueueControlOrFailClosed(
+                            Command.EndpointCleanupRpcFinished(
+                                cleanupId = upgradedCleanupId,
+                                peerId = auth.peerId,
+                                result = result,
+                                observedTokenAfterRpc = transport.observedAttemptToken(auth.peerId),
+                            ),
+                            reason = "Control queue saturated during late-initiation rejection.",
+                        )
+                    }
+                }
+            }
+            cleanup.attemptToken != null && auth.attemptToken == cleanup.attemptToken -> {
+                // Duplicate initiation for the exact same already-quarantined lifecycle.
+                _state.update { state ->
+                    appendLog(
+                        state,
+                        "Duplicate initiation for already-quarantined lifecycle (token=${auth.attemptToken}); awaiting terminal callback.",
+                    )
+                }
+            }
+            cleanup.attemptToken == null && auth.attemptToken == null -> {
+                _state.update { state ->
+                    appendLog(
+                        state,
+                        "Ignored untagged initiation for quarantined endpoint (cleanup ${cleanup.state.name.lowercase()}).",
+                    )
+                }
+            }
+            else -> {
+                // Conflicting attempt token while endpoint cleanup is unresolved -> fail closed!
+                markCleanupAmbiguous(
+                    peerId = auth.peerId,
+                    existing = cleanup,
+                    message = "Conflicting initiation token (${auth.attemptToken} vs ${cleanup.attemptToken}) during quarantine; endpoint marked AMBIGUOUS_BLOCKED until closure.",
+                )
+            }
+        }
+    }
+
     private fun rejectAndQuarantineCompetingEndpoint(
         peerId: String,
         attemptToken: Long?,
@@ -1695,7 +1788,7 @@ class SessionController(
 
     private fun tryConfirmCleanupFromLifecycle(peerId: String, eventToken: Long?, callbackLabel: String): Boolean {
         val cleanup = cleaningUpEndpoints[peerId] ?: return false
-        if (cleanup.state == CleanupState.FAILED) {
+        if (cleanup.state == CleanupState.FAILED || cleanup.state == CleanupState.AMBIGUOUS_BLOCKED) {
             return false
         }
         val tokenMatches = attemptTokenMatchesForAuth(cleanup.attemptToken, eventToken)
@@ -1711,6 +1804,25 @@ class SessionController(
             )
         }
         return true
+    }
+
+    private fun markCleanupAmbiguous(
+        peerId: String,
+        existing: EndpointCleanup,
+        message: String,
+    ) {
+        cleaningUpEndpoints[peerId] = existing.copy(state = CleanupState.AMBIGUOUS_BLOCKED)
+        _state.update { current ->
+            activeSessionErrorMessage = null
+            appendLog(
+                current.copy(
+                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    errorMessage = current.errorMessage ?: message,
+                ),
+                message,
+                isError = true,
+            )
+        }
     }
 
     private fun handleTransportEvent(event: TransportEvent) {
@@ -1761,12 +1873,7 @@ class SessionController(
                 val auth = event.authentication
                 val cleanup = cleaningUpEndpoints[auth.peerId]
                 if (cleanup != null) {
-                    _state.update { state ->
-                        appendLog(
-                            state,
-                            "Ignored connection initiation for quarantined endpoint (cleanup ${cleanup.state.name.lowercase()}).",
-                        )
-                    }
+                    handleConnectionInitiatedDuringQuarantine(auth, cleanup)
                     return
                 }
 

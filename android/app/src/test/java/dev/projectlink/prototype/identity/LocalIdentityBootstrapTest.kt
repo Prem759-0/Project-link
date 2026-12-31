@@ -21,6 +21,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -446,6 +449,7 @@ class LocalIdentityBootstrapTest {
         override val transportLabel: String = "Fake"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 16)
         override val events: Flow<TransportEvent> = _events
+        override val isEventCollectorReady: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
         val sentPayloads = mutableListOf<ByteArray>()
 
         suspend fun emit(event: TransportEvent) = _events.emit(event)

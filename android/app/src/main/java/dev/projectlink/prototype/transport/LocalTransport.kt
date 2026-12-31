@@ -119,7 +119,7 @@ sealed interface TransportEvent {
  * without rewriting Compose screens or state management.
  */
 private val NO_CONTROL_OVERFLOW: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
-private val ALWAYS_COLLECTOR_READY: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
+private val NOT_COLLECTOR_READY: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
 
 interface LocalTransport {
     val transportLabel: String
@@ -135,10 +135,13 @@ interface LocalTransport {
 
     /**
      * Explicit subscriber-readiness signal for the transport's single critical-event consumer.
-     * Callback-producing radio operations are gated until this becomes `true`.
+     *
+     * Defaults to `false` (fail-safe): concrete adapters and test transports MUST explicitly
+     * declare readiness once their single retained critical-event collector is active.
+     * Callback-producing operations (advertising, discovery, connecting) are gated while `false`.
      */
     val isEventCollectorReady: StateFlow<Boolean>
-        get() = ALWAYS_COLLECTOR_READY
+        get() = NOT_COLLECTOR_READY
 
     /**
      * Returns the adapter-observed active attempt token for [peerId] if the adapter has already

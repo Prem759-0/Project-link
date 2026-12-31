@@ -30,6 +30,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -1178,6 +1181,7 @@ class PrototypeViewModelTest {
         override val transportLabel: String = "Fake Transport"
         private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 32)
         override val events: Flow<TransportEvent> = _events
+        override val isEventCollectorReady: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
         var startAdvertisingCalls = 0
         var releaseCalls = 0

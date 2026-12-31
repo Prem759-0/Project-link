@@ -1,6 +1,7 @@
 package dev.projectlink.prototype.transport
 
 import dev.projectlink.prototype.nearby.BoundedControlEventEmitter
+import dev.projectlink.prototype.nearby.EndpointLifecycleRegistry
 import dev.projectlink.prototype.nearby.awaitTaskOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -177,5 +178,68 @@ class TransportCancellationTest {
         // Emitting after close is a safe no-op without falsely tripping overflow.
         assertFalse(emitter.emit(TransportEvent.PeerLost("ep-1"), "PeerLost"))
         assertNull(emitter.overflowError.value)
+    }
+
+    // Task 3.3I.6 Tests 8–10, 14–17: Atomic EndpointLifecycleRegistry cancellation barrier and token ownership.
+    @Test
+    fun endpointLifecycleRegistry_cancellationBarrier_retainsInitiationRacingWithDisconnect() {
+        val registry = EndpointLifecycleRegistry()
+
+        // 1. Begin pre-initiation cancellation -> arms barrier with no token yet.
+        assertNull(registry.beginCancellation("ep-race"))
+
+        // 2. Initiation races in BEFORE disconnectFromEndpoint() finishes -> fresh token assigned under barrier.
+        val decision = registry.onInitiated("ep-race")
+        assertTrue(decision is EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation)
+        val token = (decision as EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation).token
+        assertEquals(token, registry.observedToken("ep-race"))
+
+        // 3. Completing pre-initiation cancel MUST observe initiation and keep barrier armed!
+        val outcome = registry.completePreInitiationCancelIfUnobserved("ep-race")
+        assertEquals(EndpointLifecycleRegistry.PreInitCancelOutcome.InitiationObserved(token), outcome)
+        assertEquals(token, registry.observedToken("ep-race"))
+
+        // 4. Terminal callback clears that exact record; a later attempt MUST get a brand-new token.
+        assertEquals(token, registry.onTerminal("ep-race"))
+        assertNull(registry.observedToken("ep-race"))
+
+        val next = registry.onInitiated("ep-race")
+        assertTrue(next is EndpointLifecycleRegistry.InitiationDecision.Accepted)
+        val nextToken = (next as EndpointLifecycleRegistry.InitiationDecision.Accepted).token
+        assertTrue(nextToken > token)
+    }
+
+    @Test
+    fun endpointLifecycleRegistry_preInitiationWithoutInitiation_clearsCleanly() {
+        val registry = EndpointLifecycleRegistry()
+        assertNull(registry.beginCancellation("ep-clean"))
+        assertEquals(
+            EndpointLifecycleRegistry.PreInitCancelOutcome.ClearedWithoutInitiation,
+            registry.completePreInitiationCancelIfUnobserved("ep-clean"),
+        )
+        assertNull(registry.observedToken("ep-clean"))
+    }
+
+    @Test
+    fun endpointLifecycleRegistry_duplicateAndConflictingTokens_andEndpointIndependence() {
+        val registry = EndpointLifecycleRegistry()
+
+        // Accepted -> duplicate keeps same token.
+        val first = registry.onInitiated("ep-a") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val dup = registry.onInitiated("ep-a")
+        assertEquals(EndpointLifecycleRegistry.InitiationDecision.Duplicate(first.token), dup)
+
+        // Connected -> conflicting initiation marks AMBIGUOUS_BLOCKED and stays blocked even after onTerminal.
+        assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(first.token), registry.onConnected("ep-a"))
+        val conflict = registry.onInitiated("ep-a")
+        assertTrue(conflict is EndpointLifecycleRegistry.InitiationDecision.Ambiguous)
+        assertTrue(registry.isAmbiguous("ep-a"))
+        assertEquals(first.token, registry.onTerminal("ep-a"))
+        assertTrue(registry.isAmbiguous("ep-a"))
+
+        // Different endpoint ep-b operates completely independently.
+        val other = registry.onInitiated("ep-b")
+        assertTrue(other is EndpointLifecycleRegistry.InitiationDecision.Accepted)
+        assertFalse(registry.isAmbiguous("ep-b"))
     }
 }
