@@ -1413,10 +1413,17 @@ class SessionController(
                         attempt.localAccepted &&
                         attemptTokenMatchesForAuth(attempt.transportAttemptToken, event.attemptToken)
                 if (!matchesAcceptedPending) {
-                    val peerInUse = _state.value.connectedPeer?.peerId == event.peer.peerId ||
-                        activeAttempt?.peerId == event.peer.peerId ||
-                        cleaningUpEndpoints.containsKey(event.peer.peerId)
-                    if (!peerInUse) {
+                    val isUnconfirmedCurrentAttempt =
+                        attempt != null &&
+                            attempt.kind == AttemptKind.AUTHENTICATION &&
+                            attempt.peerId == event.peer.peerId &&
+                            attemptTokenMatchesForAuth(attempt.transportAttemptToken, event.attemptToken) &&
+                            !attempt.localAccepted
+                    val peerInUseByDifferentLifecycle =
+                        _state.value.connectedPeer?.peerId == event.peer.peerId ||
+                            (activeAttempt?.peerId == event.peer.peerId && !isUnconfirmedCurrentAttempt) ||
+                            cleaningUpEndpoints.containsKey(event.peer.peerId)
+                    if (!peerInUseByDifferentLifecycle) {
                         launchTransportCall {
                             runTransportUnit { transport.disconnectFromPeer(event.peer.peerId) }
                         }
