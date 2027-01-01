@@ -558,7 +558,9 @@ internal suspend fun executeRejectWithRegistry(
                 "Lifecycle token mismatch for rejectConnection ($expectedAttemptToken vs ${start.currentToken}); refusing to cancel newer attempt."
             )
         )
-        is EndpointLifecycleRegistry.CancellationStart.Ambiguous -> return Result.failure(
+        is EndpointLifecycleRegistry.CancellationStart.Ambiguous,
+        is EndpointLifecycleRegistry.CancellationStart.AmbiguousDisconnectPermitted,
+        -> return Result.failure(
             IllegalStateException("Endpoint lifecycle is ambiguous; refusing rejectConnection.")
         )
     }
