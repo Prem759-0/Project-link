@@ -27,8 +27,9 @@ import dev.projectlink.prototype.state.PrototypeUiState
 @Composable
 fun AuthenticationScreen(
     state: PrototypeUiState,
-    onAccept: () -> Unit,
-    onReject: () -> Unit,
+    onAccept: (peerId: String, attemptToken: Long?) -> Unit,
+    onReject: (peerId: String, attemptToken: Long?) -> Unit,
+    onBack: () -> Unit = {},
 ) {
     val auth = state.pendingAuthentication
 
@@ -46,9 +47,14 @@ fun AuthenticationScreen(
 
         if (auth == null) {
             Text("No pending connection request.")
-            OutlinedButton(onClick = onReject) { Text("Back") }
+            OutlinedButton(onClick = onBack) { Text("Back") }
             return
         }
+
+        // Capture the exact identity of the prompt shown to the user so a delayed tap cannot
+        // authorize or reject a different authentication attempt.
+        val displayedPeerId = auth.peerId
+        val displayedAttemptToken = auth.attemptToken
 
         Text(
             text = if (auth.isIncoming) {
@@ -135,14 +141,14 @@ fun AuthenticationScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             OutlinedButton(
-                onClick = onReject,
+                onClick = { onReject(displayedPeerId, displayedAttemptToken) },
                 modifier = Modifier.weight(1f),
             ) {
                 Text("Reject")
             }
             Button(
-                onClick = onAccept,
-                enabled = !state.localAcceptedAuth,
+                onClick = { onAccept(displayedPeerId, displayedAttemptToken) },
+                enabled = !state.localAcceptedAuth && displayedAttemptToken != null,
                 modifier = Modifier.weight(1f),
             ) {
                 Text(if (state.localAcceptedAuth) "Accepted" else "Accept")

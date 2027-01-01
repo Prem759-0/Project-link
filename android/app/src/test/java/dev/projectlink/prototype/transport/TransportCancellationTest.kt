@@ -7,6 +7,7 @@ import dev.projectlink.prototype.nearby.executeAcceptWithRegistry
 import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
 import dev.projectlink.prototype.nearby.executeRejectWithRegistry
 import dev.projectlink.prototype.nearby.executeRequestConnectionWithRegistry
+import dev.projectlink.prototype.nearby.resolveInitiationEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -865,5 +866,151 @@ class TransportCancellationTest {
         var secondCalls = 0
         assertTrue(executeRequestConnectionWithRegistry(registry, "ep-req-term") { secondCalls++ }.isFailure)
         assertEquals(0, secondCalls)
+    }
+
+    // Task 3.3I.12 Finding B (Tests 6, 7 & 8): Cancellation starting while acceptance is in flight
+    // preserves accept-in-progress ownership; late accept success or failure cannot clear
+    // cancellation or retire prematurely before both ops and terminal callback settle.
+    @Test
+    fun acceptAndCancelRace_acceptSucceedsOrFailsAfterCancelBegins_retainsCancellationAndWaitsForBoth() = runTest {
+        // Case 1: accept succeeds AFTER cancellation begins.
+        val regS = EndpointLifecycleRegistry()
+        val initS = regS.onInitiated("ep-ac-s") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val acceptGateS = CompletableDeferred<Unit>()
+        val acceptJobS = async {
+            executeAcceptWithRegistry(regS, "ep-ac-s", initS.token) { acceptGateS.await() }
+        }
+        runCurrent()
+        // Concurrent second accept is rejected while first accept is in flight.
+        assertTrue(executeAcceptWithRegistry(regS, "ep-ac-s", initS.token) {}.isFailure)
+
+        // Cancel starts while accept is suspended; terminal arrives early.
+        val cancelS = regS.beginCancellation("ep-ac-s", expectedToken = initS.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertEquals(initS.token, regS.onTerminal("ep-ac-s"))
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(initS.token),
+            regS.completeCancellation("ep-ac-s", opId = cancelS.opId, expectedToken = initS.token),
+        )
+        // Record MUST stay retained because accept is still in flight!
+        assertTrue(regS.hasRecord("ep-ac-s"))
+        assertTrue(regS.checkRequestAllowed("ep-ac-s").isFailure)
+
+        // Now accept succeeds -> record retires cleanly once BOTH cancel + terminal + accept settled.
+        acceptGateS.complete(Unit)
+        assertTrue(acceptJobS.await().isSuccess)
+        assertFalse(regS.hasRecord("ep-ac-s"))
+
+        // Case 2: accept fails AFTER cancellation begins (terminal NOT yet arrived).
+        val regF = EndpointLifecycleRegistry()
+        val initF = regF.onInitiated("ep-ac-f") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val acceptGateF = CompletableDeferred<Unit>()
+        val acceptJobF = async {
+            executeAcceptWithRegistry(regF, "ep-ac-f", initF.token) {
+                acceptGateF.await()
+                throw IllegalStateException("accept failed during cancel")
+            }
+        }
+        runCurrent()
+        val cancelF = regF.beginCancellation("ep-ac-f", expectedToken = initF.token) as EndpointLifecycleRegistry.CancellationStart.Armed
+        acceptGateF.complete(Unit)
+        assertTrue(acceptJobF.await().isFailure)
+        // Still quarantined awaiting cancel RPC + terminal callback!
+        assertTrue(regF.hasRecord("ep-ac-f"))
+        assertEquals(
+            EndpointLifecycleRegistry.CancelCompletionOutcome.AwaitingTerminalCallback(initF.token),
+            regF.completeCancellation("ep-ac-f", opId = cancelF.opId, expectedToken = initF.token),
+        )
+        assertTrue(regF.hasRecord("ep-ac-f"))
+        assertEquals(initF.token, regF.onTerminal("ep-ac-f"))
+        assertFalse(regF.hasRecord("ep-ac-f"))
+    }
+
+    // Task 3.3I.12 Finding B (Tests 9 & 10): Ordinary accept failure leaves INITIATED cleanly
+    // retryable; duplicate/stale accept completions cannot mutate newer lifecycles; coroutine
+    // cancellation stays fail-closed.
+    @Test
+    fun acceptLifecycle_ordinaryFailureRetryable_duplicateAndStaleIgnored_cancelFailClosed() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        val init1 = registry.onInitiated("ep-ac-op") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+
+        // Ordinary failure removes opId and keeps INITIATED cleanly eligible for retry.
+        val failRes = executeAcceptWithRegistry(registry, "ep-ac-op", init1.token) {
+            throw IllegalStateException("transient accept error")
+        }
+        assertTrue(failRes.isFailure)
+        assertTrue(registry.checkAcceptAllowed("ep-ac-op", init1.token).isSuccess)
+
+        val armed = registry.beginAccept("ep-ac-op", init1.token) as EndpointLifecycleRegistry.AcceptStart.Armed
+        assertEquals(
+            EndpointLifecycleRegistry.AcceptCompletionOutcome.Completed,
+            registry.completeAccept("ep-ac-op", armed.opId, init1.token, succeeded = true),
+        )
+        // Duplicate completion is safely ignored.
+        assertEquals(
+            EndpointLifecycleRegistry.AcceptCompletionOutcome.IgnoredStaleOrDuplicate,
+            registry.completeAccept("ep-ac-op", armed.opId, init1.token, succeeded = true),
+        )
+
+        // Retire lifecycle 1, start lifecycle 2: stale completion cannot mutate lifecycle 2.
+        assertEquals(init1.token, registry.onTerminal("ep-ac-op"))
+        val init2 = registry.onInitiated("ep-ac-op") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertTrue(init2.token > init1.token)
+        assertEquals(
+            EndpointLifecycleRegistry.AcceptCompletionOutcome.TokenMismatch(init2.token),
+            registry.completeAccept("ep-ac-op", armed.opId, init1.token, succeeded = true),
+        )
+        assertEquals(init2.token, registry.observedToken("ep-ac-op"))
+
+        // Coroutine cancellation during accept keeps acceptInFlight fail-closed (Task cannot be cancelled).
+        val gate = CompletableDeferred<Unit>()
+        var cancelled = false
+        val job = launch {
+            try {
+                executeAcceptWithRegistry(registry, "ep-ac-op", init2.token) { gate.await() }
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+        }
+        runCurrent()
+        job.cancelAndJoin()
+        assertTrue(cancelled)
+        assertTrue(registry.checkAcceptAllowed("ep-ac-op", init2.token).isFailure)
+    }
+
+    // Task 3.3I.12 Finding C: Real adapter initiation decision helper emits structured
+    // LifecycleAmbiguous with existing non-zero token OR null for unknown/token-zero cases.
+    @Test
+    fun resolveInitiationEvents_emitsStructuredLifecycleAmbiguousWithExistingAndNullTokens() {
+        val registry = EndpointLifecycleRegistry()
+
+        // 1. CONNECTED + conflicting initiation -> LifecycleAmbiguous carrying existing token.
+        val init = registry.onInitiated("ep-amb-1") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(init.token), registry.onConnected("ep-amb-1"))
+        val events1 = resolveInitiationEvents(registry, "ep-amb-1", "LINK-Temp-1", "1111", isIncoming = true)
+        assertEquals(2, events1.size)
+        val amb1 = events1[0] as TransportEvent.LifecycleAmbiguous
+        assertEquals("ep-amb-1", amb1.peerId)
+        assertEquals(init.token, amb1.attemptToken)
+        assertTrue(registry.isAmbiguous("ep-amb-1"))
+
+        // 2. CANCELLING with token == 0L and terminalObserved == true -> LifecycleAmbiguous with null token.
+        val preCancel = registry.beginCancellation("ep-amb-0") as EndpointLifecycleRegistry.CancellationStart.Armed
+        assertNull(preCancel.token)
+        assertNull(registry.onTerminal("ep-amb-0"))
+        val events0 = resolveInitiationEvents(registry, "ep-amb-0", "LINK-Temp-0", "0000", isIncoming = false)
+        assertEquals(2, events0.size)
+        val amb0 = events0[0] as TransportEvent.LifecycleAmbiguous
+        assertEquals("ep-amb-0", amb0.peerId)
+        assertNull(amb0.attemptToken)
+        assertTrue(registry.isAmbiguous("ep-amb-0"))
+
+        // 3. REQUESTING + untagged terminal + delayed initiation -> graduates cleanly to Accepted.
+        assertTrue(registry.tryReserveRequest("ep-req-init") is EndpointLifecycleRegistry.RequestReservation.Reserved)
+        assertNull(registry.onTerminal("ep-req-init"))
+        val reqEvents = resolveInitiationEvents(registry, "ep-req-init", "LINK-Temp-R", "2222", isIncoming = false)
+        assertEquals(1, reqEvents.size)
+        val accepted = reqEvents[0] as TransportEvent.ConnectionInitiated
+        assertNotNull(accepted.authentication.attemptToken)
+        assertFalse(registry.isAmbiguous("ep-req-init"))
     }
 }

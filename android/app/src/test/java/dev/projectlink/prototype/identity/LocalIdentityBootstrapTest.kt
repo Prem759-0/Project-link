@@ -332,14 +332,14 @@ class LocalIdentityBootstrapTest {
             // Temporary Nearby session still requires mutual confirmation and exchanges PING/PONG.
             transport.emit(
                 TransportEvent.ConnectionInitiated(
-                    PendingAuthentication("ep-1", "LINK-Temp-PEER", "7442", isIncoming = true)
+                    PendingAuthentication("ep-1", "LINK-Temp-PEER", "7442", isIncoming = true, attemptToken = 1L)
                 )
             )
             runCurrent()
             assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
-            vm.acceptPendingAuthentication()
+            vm.acceptPendingAuthentication("ep-1", 1L)
             runCurrent()
-            transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-1", "LINK-Temp-PEER")))
+            transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-1", "LINK-Temp-PEER"), attemptToken = 1L))
             runCurrent()
             assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
 

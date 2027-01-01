@@ -102,6 +102,11 @@ sealed interface TransportEvent {
         val reason: String,
         val attemptToken: Long? = null,
     ) : TransportEvent
+    data class LifecycleAmbiguous(
+        val peerId: String,
+        val attemptToken: Long?,
+        val reason: String,
+    ) : TransportEvent
     data class BytesReceived(val peerId: String, val payloadId: Long, val bytes: ByteArray) : TransportEvent
     data class PayloadTransferProgress(
         val peerId: String,

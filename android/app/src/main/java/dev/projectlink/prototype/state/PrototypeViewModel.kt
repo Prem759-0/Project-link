@@ -98,12 +98,12 @@ class PrototypeViewModel(
         sessionController.connectToPeer(peer)
     }
 
-    fun acceptPendingAuthentication() {
-        sessionController.acceptPendingAuthentication()
+    fun acceptPendingAuthentication(expectedPeerId: String, expectedAttemptToken: Long?) {
+        sessionController.acceptPendingAuthentication(expectedPeerId, expectedAttemptToken)
     }
 
-    fun rejectPendingAuthentication() {
-        sessionController.rejectPendingAuthentication()
+    fun rejectPendingAuthentication(expectedPeerId: String, expectedAttemptToken: Long?) {
+        sessionController.rejectPendingAuthentication(expectedPeerId, expectedAttemptToken)
     }
 
     fun sendPing() {

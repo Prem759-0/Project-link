@@ -92,8 +92,12 @@ fun PrototypeApp(
 
             PrototypeScreen.AUTHENTICATION -> AuthenticationScreen(
                 state = state,
-                onAccept = { viewModel.acceptPendingAuthentication() },
-                onReject = { viewModel.rejectPendingAuthentication() },
+                onAccept = { peerId, attemptToken ->
+                    viewModel.acceptPendingAuthentication(peerId, attemptToken)
+                },
+                onReject = { peerId, attemptToken ->
+                    viewModel.rejectPendingAuthentication(peerId, attemptToken)
+                },
             )
 
             PrototypeScreen.CONNECTED -> ConnectedScreen(

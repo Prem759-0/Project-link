@@ -144,7 +144,7 @@ class PrototypeViewModelTest {
         assertEquals(0, transport.acceptedPeers.size)
 
         // Local user explicitly accepts, waits for peer acceptance.
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(vm.uiState.value.localAcceptedAuth)
         assertEquals(listOf("ep-1"), transport.acceptedPeers)
@@ -234,7 +234,7 @@ class PrototypeViewModelTest {
         runCurrent()
         assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
 
-        vm.rejectPendingAuthentication()
+        vm.rejectPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertEquals(listOf("ep-2"), transport.rejectedPeers)
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
@@ -335,7 +335,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-live", "LINK-Temp-LIVE")))
         runCurrent()
@@ -360,7 +360,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
 
         advanceTimeBy(10_001L)
@@ -378,9 +378,9 @@ class PrototypeViewModelTest {
         assertEquals(listOf("ep-late"), transport.disconnectedPeers)
 
         // ConnectionRejected does NOT clear ESTABLISHED_DISCONNECT quarantine; Disconnected does.
-        transport.emit(TransportEvent.ConnectionRejected("ep-late", "Connection timed out."))
+        transport.emit(TransportEvent.ConnectionRejected("ep-late", "Connection timed out.", attemptToken = 1L))
         runCurrent()
-        transport.emit(TransportEvent.Disconnected("ep-late", "Disconnected after timeout."))
+        transport.emit(TransportEvent.Disconnected("ep-late", "Disconnected after timeout.", attemptToken = 1L))
         runCurrent()
 
         // Once quarantine clears, a still-later ConnectionEstablished is also disconnected.
@@ -425,7 +425,7 @@ class PrototypeViewModelTest {
         val peerA = PendingAuthentication("ep-a", "LINK-Temp-AAAA", "1111", isIncoming = true)
         transport.emit(TransportEvent.ConnectionInitiated(peerA))
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(vm.uiState.value.localAcceptedAuth)
 
@@ -477,7 +477,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-1", "LINK-Temp-ONE")))
         runCurrent()
@@ -515,7 +515,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-2", "LINK-Temp-TWO")))
         runCurrent()
@@ -546,7 +546,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-s1", "LINK-Temp-S1")))
         runCurrent()
@@ -580,7 +580,7 @@ class PrototypeViewModelTest {
         runCurrent()
         assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
         assertFalse(vm.uiState.value.localAcceptedAuth)
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-s1", "LINK-Temp-S1")))
         runCurrent()
@@ -613,7 +613,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-SAME")))
         runCurrent()
@@ -643,7 +643,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-SAME")))
         runCurrent()
@@ -713,7 +713,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-conc", "LINK-Temp-CONC")))
         runCurrent()
@@ -835,7 +835,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
         assertNull(vm.uiState.value.pendingAuthentication)
@@ -1170,7 +1170,7 @@ class PrototypeViewModelTest {
             )
         )
         runCurrent()
-        vm.acceptPendingAuthentication()
+        vm.acceptPendingAuthentication(vm.uiState.value.pendingAuthentication!!.peerId, vm.uiState.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer(peerId, displayName)))
         runCurrent()
@@ -1195,9 +1195,39 @@ class PrototypeViewModelTest {
         val rejectedPeers = mutableListOf<String>()
         val disconnectedPeers = mutableListOf<String>()
         val sentPayloads = mutableListOf<ByteArray>()
+        private var nextAttemptToken = 1L
+        private val activeTokensByPeer = mutableMapOf<String, Long>()
 
         suspend fun emit(event: TransportEvent) {
-            _events.emit(event)
+            val tagged = when (event) {
+                is TransportEvent.ConnectionInitiated -> {
+                    val auth = event.authentication
+                    if (auth.attemptToken != null) {
+                        activeTokensByPeer[auth.peerId] = auth.attemptToken
+                        event
+                    } else {
+                        val token = activeTokensByPeer.getOrPut(auth.peerId) { nextAttemptToken++ }
+                        event.copy(authentication = auth.copy(attemptToken = token))
+                    }
+                }
+                is TransportEvent.ConnectionEstablished -> {
+                    if (event.attemptToken != null) event else event.copy(attemptToken = activeTokensByPeer[event.peer.peerId])
+                }
+                is TransportEvent.ConnectionRejected -> {
+                    val token = event.attemptToken ?: activeTokensByPeer.remove(event.peerId)
+                    event.copy(attemptToken = token)
+                }
+                is TransportEvent.ConnectionFailed -> {
+                    val token = event.attemptToken ?: activeTokensByPeer.remove(event.peerId)
+                    event.copy(attemptToken = token)
+                }
+                is TransportEvent.Disconnected -> {
+                    val token = event.attemptToken ?: activeTokensByPeer.remove(event.peerId)
+                    event.copy(attemptToken = token)
+                }
+                else -> event
+            }
+            _events.emit(tagged)
         }
 
         override fun checkAvailability(): TransportAvailability {

@@ -213,9 +213,19 @@ class SessionController(
         data class ConnectToPeer(val peer: DiscoveredPeer) : Command
         data class RequestConnectionFinished(val attemptId: Long, val result: Result<Unit>) : Command
 
-        data object AcceptPendingAuthentication : Command
-        data class AcceptAuthenticationFinished(val attemptId: Long, val result: Result<Unit>) : Command
-        data object RejectPendingAuthentication : Command
+        data class AcceptPendingAuthentication(
+            val expectedPeerId: String,
+            val expectedAttemptToken: Long?,
+        ) : Command
+        data class AcceptAuthenticationFinished(
+            val attemptId: Long,
+            val peerId: String,
+            val result: Result<Unit>,
+        ) : Command
+        data class RejectPendingAuthentication(
+            val expectedPeerId: String,
+            val expectedAttemptToken: Long?,
+        ) : Command
 
         data class EndpointCleanupRpcFinished(
             val cleanupId: Long,
@@ -443,16 +453,16 @@ class SessionController(
         )
     }
 
-    fun acceptPendingAuthentication() {
+    fun acceptPendingAuthentication(expectedPeerId: String, expectedAttemptToken: Long?) {
         enqueueControlOrFailClosed(
-            Command.AcceptPendingAuthentication,
+            Command.AcceptPendingAuthentication(expectedPeerId, expectedAttemptToken),
             reason = "Control queue saturated during acceptPendingAuthentication.",
         )
     }
 
-    fun rejectPendingAuthentication() {
+    fun rejectPendingAuthentication(expectedPeerId: String, expectedAttemptToken: Long?) {
         enqueueControlOrFailClosed(
-            Command.RejectPendingAuthentication,
+            Command.RejectPendingAuthentication(expectedPeerId, expectedAttemptToken),
             reason = "Control queue saturated during rejectPendingAuthentication.",
         )
     }
@@ -933,18 +943,42 @@ class SessionController(
                 }
             }
 
-            Command.AcceptPendingAuthentication -> {
+            is Command.AcceptPendingAuthentication -> {
+                if (command.expectedAttemptToken == null) {
+                    _state.update { current ->
+                        appendLog(
+                            current,
+                            "Refused accept: missing attempt token cannot authorize connection.",
+                            isError = true,
+                        )
+                    }
+                    return
+                }
                 val attempt = activeAttempt ?: return
                 if (attempt.kind != AttemptKind.AUTHENTICATION || attempt.localAccepted) {
                     return
                 }
                 val pending = _state.value.pendingAuthentication ?: return
                 if (pending.peerId != attempt.peerId) return
-                if (!tokensMatch(attempt.transportAttemptToken, pending.attemptToken)) {
+                if (command.expectedPeerId != attempt.peerId || command.expectedPeerId != pending.peerId) {
                     _state.update { current ->
                         appendLog(
                             current,
-                            "Refused accept: pending authentication token did not match active attempt.",
+                            "Ignored stale accept: prompt peer did not match active authentication prompt.",
+                            isError = true,
+                        )
+                    }
+                    return
+                }
+                if (attempt.transportAttemptToken == null ||
+                    pending.attemptToken == null ||
+                    command.expectedAttemptToken != attempt.transportAttemptToken ||
+                    command.expectedAttemptToken != pending.attemptToken
+                ) {
+                    _state.update { current ->
+                        appendLog(
+                            current,
+                            "Ignored stale accept: prompt attempt token did not match active authentication prompt.",
                             isError = true,
                         )
                     }
@@ -1002,7 +1036,11 @@ class SessionController(
                     )
                     if (!closeRequested.get()) {
                         enqueueControlOrFailClosed(
-                            Command.AcceptAuthenticationFinished(acceptedAttempt.id, result),
+                            Command.AcceptAuthenticationFinished(
+                                attemptId = acceptedAttempt.id,
+                                peerId = acceptedAttempt.peerId,
+                                result = result,
+                            ),
                             reason = "Control queue saturated during acceptConnection completion.",
                         )
                     }
@@ -1010,8 +1048,19 @@ class SessionController(
             }
 
             is Command.AcceptAuthenticationFinished -> {
-                val currentAttempt = activeAttempt ?: return
-                if (currentAttempt.id != command.attemptId || currentAttempt.kind != AttemptKind.AUTHENTICATION) {
+                val currentAttempt = activeAttempt
+                if (currentAttempt == null ||
+                    currentAttempt.id != command.attemptId ||
+                    currentAttempt.kind != AttemptKind.AUTHENTICATION
+                ) {
+                    if (command.result.isSuccess && cleaningUpEndpoints.containsKey(command.peerId)) {
+                        _state.update { current ->
+                            appendLog(
+                                current,
+                                "Late acceptConnection succeeded after cancellation began; retaining quarantine and awaiting teardown.",
+                            )
+                        }
+                    }
                     return
                 }
                 command.result.onFailure { error ->
@@ -1034,11 +1083,27 @@ class SessionController(
                 }
             }
 
-            Command.RejectPendingAuthentication -> {
+            is Command.RejectPendingAuthentication -> {
                 val attempt = activeAttempt ?: return
                 if (attempt.kind != AttemptKind.AUTHENTICATION) return
                 val pending = _state.value.pendingAuthentication ?: return
                 if (pending.peerId != attempt.peerId) return
+                if (command.expectedPeerId != attempt.peerId ||
+                    command.expectedPeerId != pending.peerId ||
+                    command.expectedAttemptToken == null ||
+                    attempt.transportAttemptToken == null ||
+                    pending.attemptToken == null ||
+                    command.expectedAttemptToken != attempt.transportAttemptToken ||
+                    command.expectedAttemptToken != pending.attemptToken
+                ) {
+                    _state.update { current ->
+                        appendLog(
+                            current,
+                            "Ignored stale reject: prompt identity or attempt token did not match active authentication prompt.",
+                        )
+                    }
+                    return
+                }
 
                 cancelTimeoutForAttempt(attempt.id)
                 activeAttempt = null
@@ -2628,6 +2693,55 @@ class SessionController(
                             isError = true,
                         )
                     }
+                }
+            }
+
+            is TransportEvent.LifecycleAmbiguous -> {
+                val peerId = event.peerId
+                val matchingAttempt = activeAttempt?.takeIf { it.peerId == peerId }
+                if (matchingAttempt != null) {
+                    cancelTimeoutForAttempt(matchingAttempt.id)
+                    activeAttempt = null
+                }
+                val wasConnected = _state.value.connectedPeer?.peerId == peerId
+                if (wasConnected) {
+                    cancelAnyTimeout()
+                    clearPingSession()
+                }
+                val existing = cleaningUpEndpoints[peerId]
+                cleaningUpEndpoints[peerId] = if (existing != null) {
+                    existing.copy(
+                        attemptToken = existing.attemptToken ?: event.attemptToken,
+                        state = CleanupState.AMBIGUOUS_BLOCKED,
+                    )
+                } else {
+                    EndpointCleanup(
+                        cleanupId = nextCleanupId++,
+                        peerId = peerId,
+                        attemptToken = event.attemptToken,
+                        reason = CleanupReason.ESTABLISHED_DISCONNECT,
+                        state = CleanupState.AMBIGUOUS_BLOCKED,
+                    )
+                }
+                val message = "Endpoint lifecycle ambiguous (AMBIGUOUS_BLOCKED, token=${event.attemptToken}): ${event.reason}"
+                _state.update { state ->
+                    activeSessionErrorMessage = null
+                    appendLog(
+                        state.copy(
+                            connectedPeer = if (wasConnected) null else state.connectedPeer,
+                            requestingPeerId = if (state.requestingPeerId == peerId) null else state.requestingPeerId,
+                            pendingAuthentication = if (state.pendingAuthentication?.peerId == peerId) null else state.pendingAuthentication,
+                            localAcceptedAuth = if (state.pendingAuthentication?.peerId == peerId) false else state.localAcceptedAuth,
+                            lastPingSequence = if (wasConnected) 0L else state.lastPingSequence,
+                            lastPongSequence = if (wasConnected) null else state.lastPongSequence,
+                            lastPongRoundTripMs = if (wasConnected) null else state.lastPongRoundTripMs,
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                            statusMessage = "Endpoint blocked due to ambiguous lifecycle; use Disconnect to request teardown.",
+                            errorMessage = state.errorMessage ?: message,
+                        ),
+                        message,
+                        isError = true,
+                    )
                 }
             }
 

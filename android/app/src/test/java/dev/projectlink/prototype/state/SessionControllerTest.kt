@@ -1,5 +1,8 @@
 package dev.projectlink.prototype.state
 
+import dev.projectlink.prototype.nearby.EndpointLifecycleRegistry
+import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
+import dev.projectlink.prototype.nearby.resolveInitiationEvents
 import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.transport.ConnectedPeer
@@ -183,8 +186,8 @@ class SessionControllerTest {
         controller.startAdvertising()
         controller.startDiscovery()
         controller.connectToPeer(peer)
-        controller.acceptPendingAuthentication()
-        controller.rejectPendingAuthentication()
+        controller.acceptPendingAuthentication("ep-ghost", 1L)
+        controller.rejectPendingAuthentication("ep-ghost", 1L)
         controller.sendPing()
         controller.disconnect()
         controller.stopAdvertising()
@@ -223,7 +226,7 @@ class SessionControllerTest {
         val controller = createController(transport)
         runCurrent()
 
-        connectPeer(transport, controller, peerId = "ep-err", displayName = "LINK-Temp-ERR", token = "5555")
+        connectPeer(transport, controller, peerId = "ep-err", displayName = "LINK-Temp-ERR", token = "5555", attemptToken = 1L)
         transport.emit(
             TransportEvent.PayloadTransferProgress(
                 peerId = "ep-err",
@@ -237,15 +240,15 @@ class SessionControllerTest {
         assertEquals("Payload transfer failure.", controller.state.value.errorMessage)
         assertTrue(controller.state.value.sessionLog.any { it.isError && it.message == "Payload #99 failure." })
 
-        transport.emit(TransportEvent.Disconnected("ep-err", "Peer left range."))
+        transport.emit(TransportEvent.Disconnected("ep-err", "Peer left range.", attemptToken = 1L))
         runCurrent()
         assertNull(controller.state.value.errorMessage)
         assertEquals("Peer left range.", controller.state.value.statusMessage)
         assertTrue(controller.state.value.sessionLog.any { it.isError && it.message == "Payload #99 failure." })
 
-        connectPeer(transport, controller, peerId = "ep-err2", displayName = "LINK-Temp-ERR2", token = "6666")
+        connectPeer(transport, controller, peerId = "ep-err2", displayName = "LINK-Temp-ERR2", token = "6666", attemptToken = 2L)
         controller.reportNonSessionError("Permission revoked.")
-        transport.emit(TransportEvent.Disconnected("ep-err2", "Peer left range."))
+        transport.emit(TransportEvent.Disconnected("ep-err2", "Peer left range.", attemptToken = 2L))
         runCurrent()
         assertEquals("Permission revoked.", controller.state.value.errorMessage)
     }
@@ -456,7 +459,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
 
         // Task completed successfully, but terminal ConnectionRejected has NOT arrived yet!
@@ -502,7 +505,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-fail"))
 
@@ -528,7 +531,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         advanceTimeBy(10_001L)
         runCurrent()
@@ -543,7 +546,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
 
         transport.emit(
@@ -584,7 +587,7 @@ class SessionControllerTest {
         assertEquals("4444", controller.state.value.pendingAuthentication?.authToken)
         assertNull(controller.state.value.errorMessage)
 
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(
             TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-NEW"), attemptToken = 20L)
@@ -615,7 +618,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
 
         advanceTimeBy(10_001L)
@@ -860,7 +863,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
 
         assertNull(controller.state.value.errorMessage)
@@ -1162,7 +1165,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb"))
 
@@ -1254,7 +1257,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-2sig-rej"))
 
@@ -1295,7 +1298,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
 
         // Terminal callback arrives first.
@@ -1352,7 +1355,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb-term"))
 
@@ -1382,7 +1385,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-close-clean"))
 
@@ -1858,7 +1861,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         assertEquals(listOf("ep-tok" to 42L), transport.acceptCalls)
 
@@ -1993,7 +1996,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(
             TransportEvent.ConnectionInitiated(
@@ -2036,7 +2039,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.rejectPendingAuthentication()
+        controller.rejectPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         rejectGate.complete(Result.failure(IllegalStateException("initial reject failed")))
         runCurrent()
@@ -2088,6 +2091,237 @@ class SessionControllerTest {
         runCurrent()
     }
 
+    // Task 3.3I.12 Finding A (Tests 1, 2, 3, 4 & 5): Prompt-bound Accept and Reject refuse stale
+    // prompts, peer ID mismatches, token mismatches, and null tokens without touching newer attempt.
+    @Test
+    fun promptBoundConsent_refusesStaleAcceptAndReject_andMismatchedOrNullTokens() = runTest(dispatcher) {
+        val transport = TrackingFakeTransport()
+        val controller = createController(transport)
+        val vm = PrototypeViewModel(sessionController = controller)
+        runCurrent()
+
+        // Attempt A displayed, then times out and is replaced by Attempt B.
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-pa", "LINK-Temp-A", "1111", isIncoming = true, attemptToken = 10L)
+            )
+        )
+        runCurrent()
+        val promptA = vm.uiState.value.pendingAuthentication!!
+        assertEquals(10L, promptA.attemptToken)
+
+        advanceTimeBy(10_001L)
+        runCurrent()
+        transport.emit(TransportEvent.ConnectionRejected("ep-pa", "timeout", attemptToken = 10L))
+        runCurrent()
+
+        transport.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-pa", "LINK-Temp-B", "2222", isIncoming = true, attemptToken = 20L)
+            )
+        )
+        runCurrent()
+        assertEquals("2222", vm.uiState.value.pendingAuthentication?.authToken)
+
+        // 1. Old Accept(A) cannot authorize Attempt B.
+        vm.acceptPendingAuthentication(promptA.peerId, promptA.attemptToken)
+        // 2. Old Reject(A) cannot reject Attempt B.
+        vm.rejectPendingAuthentication(promptA.peerId, promptA.attemptToken)
+        // 3. Peer ID mismatch refused.
+        vm.acceptPendingAuthentication("ep-other", 20L)
+        vm.rejectPendingAuthentication("ep-other", 20L)
+        // 4. Token mismatch refused.
+        vm.acceptPendingAuthentication("ep-pa", 99L)
+        vm.rejectPendingAuthentication("ep-pa", 99L)
+        // 5. Null token refused.
+        vm.acceptPendingAuthentication("ep-pa", null)
+        vm.rejectPendingAuthentication("ep-pa", null)
+        runCurrent()
+
+        assertFalse(controller.state.value.localAcceptedAuth)
+        assertTrue(transport.acceptedPeers.isEmpty())
+        assertEquals(listOf("ep-pa"), transport.rejectedPeers)
+        assertEquals("2222", vm.uiState.value.pendingAuthentication?.authToken)
+        assertEquals(20L, vm.uiState.value.pendingAuthentication?.attemptToken)
+
+        // Exact matching prompt B succeeds cleanly.
+        vm.acceptPendingAuthentication("ep-pa", 20L)
+        runCurrent()
+        assertTrue(controller.state.value.localAcceptedAuth)
+        assertEquals(listOf("ep-pa" to 20L), transport.acceptCalls)
+        controller.close()
+        runCurrent()
+    }
+
+    // Task 3.3I.12 Finding B (Tests 7 & 8): Late acceptConnection success OR failure arriving after
+    // cancellation began never enters CONNECTED and retains quarantine.
+    @Test
+    fun acceptCompletesAfterCancellationBegan_neverEntersConnectedAndRetainsQuarantine() = runTest(dispatcher) {
+        // Case A: accept succeeds after cancel began.
+        val acceptGateS = CompletableDeferred<Result<Unit>>()
+        val transportS = TrackingFakeTransport(acceptGateProvider = { acceptGateS })
+        val controllerS = createController(transportS)
+        val vmS = PrototypeViewModel(sessionController = controllerS)
+        runCurrent()
+
+        transportS.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-lat-s", "LINK-Temp-LS", "3333", isIncoming = true, attemptToken = 30L)
+            )
+        )
+        runCurrent()
+        controllerS.acceptPendingAuthentication("ep-lat-s", 30L)
+        runCurrent()
+        assertTrue(controllerS.state.value.localAcceptedAuth)
+
+        // User disconnects while accept RPC is still in flight.
+        controllerS.disconnect()
+        runCurrent()
+        assertTrue(controllerS.state.value.pendingCleanupPeerIds.contains("ep-lat-s"))
+
+        // Accept RPC now succeeds late -> MUST NOT enter CONNECTED or clear quarantine!
+        acceptGateS.complete(Result.success(Unit))
+        runCurrent()
+        assertNull(controllerS.state.value.connectedPeer)
+        assertNull(vmS.uiState.value.connectedPeer)
+        assertTrue(controllerS.state.value.pendingCleanupPeerIds.contains("ep-lat-s"))
+        assertTrue(
+            controllerS.state.value.sessionLog.any { it.message.contains("Late acceptConnection succeeded", ignoreCase = true) }
+        )
+
+        // Even a late ConnectionEstablished cannot enter CONNECTED.
+        transportS.emit(
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-lat-s", "LINK-Temp-LS"), attemptToken = 30L)
+        )
+        runCurrent()
+        assertNull(controllerS.state.value.connectedPeer)
+        assertTrue(vmS.uiState.value.screen != PrototypeScreen.CONNECTED)
+
+        // Case B: accept fails after cancel began -> quarantine remains intact.
+        val acceptGateF = CompletableDeferred<Result<Unit>>()
+        val transportF = TrackingFakeTransport(acceptGateProvider = { acceptGateF })
+        val controllerF = createController(transportF)
+        runCurrent()
+
+        transportF.emit(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication("ep-lat-f", "LINK-Temp-LF", "4444", isIncoming = true, attemptToken = 40L)
+            )
+        )
+        runCurrent()
+        controllerF.acceptPendingAuthentication("ep-lat-f", 40L)
+        runCurrent()
+        controllerF.disconnect()
+        runCurrent()
+        acceptGateF.complete(Result.failure(IllegalStateException("late accept failed")))
+        runCurrent()
+        assertTrue(controllerF.state.value.pendingCleanupPeerIds.contains("ep-lat-f"))
+        assertNull(controllerF.state.value.connectedPeer)
+
+        controllerS.close()
+        controllerF.close()
+        runCurrent()
+    }
+
+    // Task 3.3I.12 Finding C (Tests 11, 12 & 13): End-to-end integration test driving the REAL
+    // EndpointLifecycleRegistry + resolveInitiationEvents() + executeDisconnectWithRegistry() into
+    // SessionController for BOTH existing non-zero token and unknown/token-zero ambiguity cases.
+    @Test
+    fun realAdapterAmbiguity_existingTokenAndZeroToken_blockReuseAndDisconnectViaRegistry() = runTest(dispatcher) {
+        val registry = EndpointLifecycleRegistry()
+        var realDisconnectCalls = mutableListOf<String>()
+        val backingTransport = object : LocalTransport {
+            override val transportLabel: String = "Registry-Backed Fake Transport"
+            private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 32)
+            override val events: Flow<TransportEvent> = _events
+            override val isEventCollectorReady: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
+            suspend fun emitAll(list: List<TransportEvent>) { list.forEach { _events.emit(it) } }
+            suspend fun emit(event: TransportEvent) = _events.emit(event)
+            override fun observedAttemptToken(peerId: String): Long? = registry.observedToken(peerId)
+            override fun checkAvailability(): TransportAvailability = TransportAvailability.Available
+            override suspend fun startAdvertising(localDisplayName: String, serviceId: String) = Result.success(Unit)
+            override suspend fun stopAdvertising() = Unit
+            override suspend fun startDiscovery(serviceId: String) = Result.success(Unit)
+            override suspend fun stopDiscovery() = Unit
+            override suspend fun requestConnection(localDisplayName: String, peerId: String) = Result.success(Unit)
+            override suspend fun acceptConnection(peerId: String, expectedAttemptToken: Long?) = Result.success(Unit)
+            override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?) = Result.success(Unit)
+            override suspend fun sendBytes(peerId: String, bytes: ByteArray) = Result.success(1L)
+            override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) {
+                executeDisconnectWithRegistry(
+                    registry = registry,
+                    peerId = peerId,
+                    expectedAttemptToken = expectedAttemptToken,
+                    invokeDisconnect = { realDisconnectCalls.add(peerId) },
+                )
+            }
+            override fun release() { registry.clear() }
+        }
+
+        val controller = SessionController(
+            transport = backingTransport,
+            serviceId = "dev.projectlink.test",
+            localDisplayName = "LINK-Temp-AMB",
+            dispatcher = dispatcher,
+        )
+        runCurrent()
+
+        // Case 1 (Test 11 & 13): CONNECTED + conflicting initiation -> LifecycleAmbiguous with existing token.
+        val init1Events = resolveInitiationEvents(registry, "ep-real-1", "LINK-Temp-1", "5555", isIncoming = true)
+        val token1 = (init1Events.last() as TransportEvent.ConnectionInitiated).authentication.attemptToken!!
+        backingTransport.emitAll(init1Events)
+        runCurrent()
+        controller.acceptPendingAuthentication("ep-real-1", token1)
+        runCurrent()
+        assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(token1), registry.onConnected("ep-real-1"))
+        backingTransport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-real-1", "LINK-Temp-1"), token1))
+        runCurrent()
+        assertEquals("ep-real-1", controller.state.value.connectedPeer?.peerId)
+
+        // Real adapter detects conflict and emits LifecycleAmbiguous carrying existing token1 FIRST.
+        val conflictEvents = resolveInitiationEvents(registry, "ep-real-1", "LINK-Temp-1B", "6666", isIncoming = true)
+        assertTrue(conflictEvents.first() is TransportEvent.LifecycleAmbiguous)
+        assertEquals(token1, (conflictEvents.first() as TransportEvent.LifecycleAmbiguous).attemptToken)
+        backingTransport.emitAll(conflictEvents)
+        runCurrent()
+
+        assertNull(controller.state.value.connectedPeer)
+        assertNull(controller.state.value.pendingAuthentication)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-real-1"))
+        assertTrue(controller.state.value.errorMessage?.contains("AMBIGUOUS_BLOCKED") == true)
+
+        // User-requested disconnect invokes the REAL executeDisconnectWithRegistry teardown path.
+        controller.disconnect()
+        runCurrent()
+        assertEquals(listOf("ep-real-1"), realDisconnectCalls)
+        assertTrue(registry.isAmbiguous("ep-real-1"))
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-real-1"))
+
+        // Case 2 (Test 12 & 13): CANCELLING with token == 0L + terminalObserved -> LifecycleAmbiguous(token=null).
+        realDisconnectCalls.clear()
+        assertTrue(registry.beginCancellation("ep-real-0") is EndpointLifecycleRegistry.CancellationStart.Armed)
+        assertNull(registry.onTerminal("ep-real-0"))
+        val zeroEvents = resolveInitiationEvents(registry, "ep-real-0", "LINK-Temp-0", "7777", isIncoming = false)
+        assertTrue(zeroEvents.first() is TransportEvent.LifecycleAmbiguous)
+        assertNull((zeroEvents.first() as TransportEvent.LifecycleAmbiguous).attemptToken)
+        backingTransport.emitAll(zeroEvents)
+        runCurrent()
+
+        assertNull(controller.state.value.pendingAuthentication)
+        assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-real-0"))
+        assertTrue(registry.isAmbiguous("ep-real-0"))
+
+        // User disconnect calls real teardown for BOTH ambiguous endpoints while keeping both blocked.
+        controller.disconnect()
+        runCurrent()
+        assertTrue(realDisconnectCalls.contains("ep-real-0"))
+        assertTrue(registry.isAmbiguous("ep-real-0"))
+        assertTrue(registry.checkRequestAllowed("ep-real-0").isFailure)
+
+        controller.close()
+        runCurrent()
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
         transport: TrackingFakeTransport,
         controller: SessionController,
@@ -2102,7 +2336,7 @@ class SessionControllerTest {
             )
         )
         runCurrent()
-        controller.acceptPendingAuthentication()
+        controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(
             TransportEvent.ConnectionEstablished(

@@ -159,11 +159,29 @@ internal class EndpointLifecycleRegistry {
         val token: Long,
         val phase: EndpointLifecyclePhase,
         val activeCancellationIds: Set<Long> = emptySet(),
+        val activeAcceptIds: Set<Long> = emptySet(),
         val terminalObserved: Boolean = false,
         val requestReservationId: Long = 0L,
     ) {
         val cancellationInFlight: Boolean
             get() = activeCancellationIds.isNotEmpty()
+
+        val acceptInFlight: Boolean
+            get() = activeAcceptIds.isNotEmpty()
+    }
+
+    sealed interface AcceptStart {
+        data class Armed(val opId: Long, val token: Long) : AcceptStart
+        data class Rejected(val reason: String) : AcceptStart
+    }
+
+    sealed interface AcceptCompletionOutcome {
+        data object Completed : AcceptCompletionOutcome
+        data object AlreadyCleared : AcceptCompletionOutcome
+        data object IgnoredStaleOrDuplicate : AcceptCompletionOutcome
+        data class TokenMismatch(val currentToken: Long) : AcceptCompletionOutcome
+        data class CancellationPending(val token: Long) : AcceptCompletionOutcome
+        data class Ambiguous(val token: Long) : AcceptCompletionOutcome
     }
 
     sealed interface RequestReservation {
@@ -206,6 +224,7 @@ internal class EndpointLifecycleRegistry {
     private val records = HashMap<String, LifecycleRecord>()
     private var nextToken: Long = 1L
     private var nextCancellationOpId: Long = 1L
+    private var nextAcceptOpId: Long = 1L
     private var nextRequestReservationId: Long = 1L
 
     fun onInitiated(endpointId: String): InitiationDecision = synchronized(lock) {
@@ -335,6 +354,16 @@ internal class EndpointLifecycleRegistry {
             )
         }
         return when {
+            updated.acceptInFlight -> {
+                // Keep record until in-flight acceptance also settles so late accept completion
+                // cannot race against a retired/reused endpoint ID.
+                records[endpointId] = updated
+                if (updated.token > 0L) {
+                    CancelCompletionOutcome.AwaitingTerminalCallback(updated.token)
+                } else {
+                    CancelCompletionOutcome.CancellationsStillInFlight(token = null, remainingOps = updated.activeAcceptIds.size)
+                }
+            }
             updated.terminalObserved -> {
                 records.remove(endpointId)
                 CancelCompletionOutcome.Retired(updated.token.takeIf { it > 0L })
@@ -385,8 +414,8 @@ internal class EndpointLifecycleRegistry {
             // uninitiated REQUESTING reservation or allow a duplicate outgoing request.
             return null
         }
-        if (existing.cancellationInFlight) {
-            // Preserve lifecycle identity until the pending cancellation RPC finishes too.
+        if (existing.cancellationInFlight || existing.acceptInFlight) {
+            // Preserve lifecycle identity until pending cancellation or accept RPCs finish too.
             records[endpointId] = existing.copy(terminalObserved = true)
             return existing.token.takeIf { it > 0L }
         }
@@ -395,9 +424,103 @@ internal class EndpointLifecycleRegistry {
     }
 
     /**
-     * Validates that [acceptConnection] is allowed strictly for the currently active,
-     * uncancelled, unambiguous [EndpointLifecyclePhase.INITIATED] lifecycle matching
-     * [expectedToken]. Fails closed on null, mismatched, cancelling, or ambiguous tokens.
+     * Atomically validates acceptance eligibility and registers an accept-in-progress operation ID
+     * without holding [lock] across Play services RPCs.
+     *
+     * State transitions:
+     * - `INITIATED` (no cancel, no terminal, no accept in flight, exact non-null token match)
+     *   -> `INITIATED` with `activeAcceptIds += opId`.
+     * - All other states / null or mismatched tokens -> [AcceptStart.Rejected].
+     */
+    fun beginAccept(endpointId: String, expectedToken: Long?): AcceptStart = synchronized(lock) {
+        val existing = records[endpointId]
+            ?: return AcceptStart.Rejected(
+                "Blocked acceptConnection for endpoint $endpointId: no active initiated lifecycle."
+            )
+        if (existing.phase != EndpointLifecyclePhase.INITIATED ||
+            existing.cancellationInFlight ||
+            existing.terminalObserved ||
+            existing.acceptInFlight
+        ) {
+            return AcceptStart.Rejected(
+                "Blocked acceptConnection for endpoint $endpointId: lifecycle not eligible " +
+                    "(phase=${existing.phase}, token=${existing.token}, activeCancelOps=${existing.activeCancellationIds.size}, " +
+                    "activeAcceptOps=${existing.activeAcceptIds.size}, terminalObserved=${existing.terminalObserved})."
+            )
+        }
+        if (expectedToken == null || existing.token <= 0L || existing.token != expectedToken) {
+            return AcceptStart.Rejected(
+                "Blocked acceptConnection for endpoint $endpointId: attempt token mismatch " +
+                    "($expectedToken vs ${existing.token})."
+            )
+        }
+        val opId = nextAcceptOpId++
+        records[endpointId] = existing.copy(
+            activeAcceptIds = existing.activeAcceptIds + opId,
+        )
+        return AcceptStart.Armed(opId = opId, token = existing.token)
+    }
+
+    /**
+     * Settles an accept-in-progress operation.
+     *
+     * State transitions:
+     * - Missing record -> [AcceptCompletionOutcome.AlreadyCleared] (never recreates).
+     * - `AMBIGUOUS_BLOCKED` -> removes settled `opId` only, preserves `AMBIGUOUS_BLOCKED`.
+     * - Token mismatch -> [AcceptCompletionOutcome.TokenMismatch] (never touches newer lifecycle).
+     * - Unknown/duplicate `opId` -> [AcceptCompletionOutcome.IgnoredStaleOrDuplicate].
+     * - `CANCELLING` or cancellation in flight -> removes `opId` only; never clears cancellation or
+     *   promotes to `CONNECTED`. Retires only if no cancel ops remain AND `terminalObserved == true`.
+     * - `terminalObserved` with no cancel in flight -> removes `opId`; retires record once empty.
+     * - Normal `INITIATED` / `CONNECTED` -> removes `opId`; ordinary failure leaves `INITIATED` intact.
+     */
+    fun completeAccept(
+        endpointId: String,
+        opId: Long,
+        expectedToken: Long?,
+        @Suppress("UNUSED_PARAMETER") succeeded: Boolean,
+    ): AcceptCompletionOutcome = synchronized(lock) {
+        val existing = records[endpointId] ?: return AcceptCompletionOutcome.AlreadyCleared
+        if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
+            if (opId in existing.activeAcceptIds) {
+                records[endpointId] = existing.copy(activeAcceptIds = existing.activeAcceptIds - opId)
+            }
+            return AcceptCompletionOutcome.Ambiguous(existing.token)
+        }
+        if (expectedToken != null && existing.token != expectedToken) {
+            return AcceptCompletionOutcome.TokenMismatch(existing.token)
+        }
+        if (opId !in existing.activeAcceptIds) {
+            return AcceptCompletionOutcome.IgnoredStaleOrDuplicate
+        }
+        val remainingAcceptIds = existing.activeAcceptIds - opId
+        val updated = existing.copy(activeAcceptIds = remainingAcceptIds)
+        return when {
+            updated.phase == EndpointLifecyclePhase.CANCELLING || updated.cancellationInFlight -> {
+                if (remainingAcceptIds.isEmpty() && !updated.cancellationInFlight && updated.terminalObserved) {
+                    records.remove(endpointId)
+                } else {
+                    records[endpointId] = updated
+                }
+                AcceptCompletionOutcome.CancellationPending(updated.token)
+            }
+            updated.terminalObserved -> {
+                if (remainingAcceptIds.isEmpty()) {
+                    records.remove(endpointId)
+                } else {
+                    records[endpointId] = updated
+                }
+                AcceptCompletionOutcome.Completed
+            }
+            else -> {
+                records[endpointId] = updated
+                AcceptCompletionOutcome.Completed
+            }
+        }
+    }
+
+    /**
+     * Read-only mirror of [beginAccept] checking that [acceptConnection] is currently eligible.
      */
     fun checkAcceptAllowed(endpointId: String, expectedToken: Long?): Result<Unit> = synchronized(lock) {
         val existing = records[endpointId]
@@ -408,13 +531,14 @@ internal class EndpointLifecycleRegistry {
             )
         if (existing.phase != EndpointLifecyclePhase.INITIATED ||
             existing.cancellationInFlight ||
-            existing.terminalObserved
+            existing.terminalObserved ||
+            existing.acceptInFlight
         ) {
             return Result.failure(
                 IllegalStateException(
                     "Blocked acceptConnection for endpoint $endpointId: lifecycle not eligible " +
                         "(phase=${existing.phase}, token=${existing.token}, activeCancelOps=${existing.activeCancellationIds.size}, " +
-                        "terminalObserved=${existing.terminalObserved})."
+                        "activeAcceptOps=${existing.activeAcceptIds.size}, terminalObserved=${existing.terminalObserved})."
                 )
             )
         }
@@ -536,11 +660,57 @@ internal suspend fun executeAcceptWithRegistry(
     expectedAttemptToken: Long?,
     invokeAccept: suspend () -> Unit,
 ): Result<Unit> {
-    val allowed = registry.checkAcceptAllowed(peerId, expectedAttemptToken)
-    if (allowed.isFailure) {
-        return allowed
+    val start = registry.beginAccept(peerId, expectedAttemptToken)
+    val (opId, token) = when (start) {
+        is EndpointLifecycleRegistry.AcceptStart.Armed -> start.opId to start.token
+        is EndpointLifecycleRegistry.AcceptStart.Rejected -> {
+            return Result.failure(IllegalStateException(start.reason))
+        }
     }
-    return runTransportCatching { invokeAccept() }
+    // Coroutine cancellation rethrows before completeAccept() so cancellation is never mistaken
+    // for completed platform teardown (Play services Task exposes no cancellation API).
+    val result = runTransportCatching { invokeAccept() }
+    registry.completeAccept(peerId, opId = opId, expectedToken = token, succeeded = result.isSuccess)
+    return result
+}
+
+internal fun resolveInitiationEvents(
+    registry: EndpointLifecycleRegistry,
+    endpointId: String,
+    displayName: String,
+    authToken: String,
+    isIncoming: Boolean,
+): List<TransportEvent> {
+    val decision = registry.onInitiated(endpointId)
+    val events = mutableListOf<TransportEvent>()
+    val token = when (decision) {
+        is EndpointLifecycleRegistry.InitiationDecision.Accepted -> decision.token
+        is EndpointLifecycleRegistry.InitiationDecision.Duplicate -> decision.token
+        is EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation -> decision.token
+        is EndpointLifecycleRegistry.InitiationDecision.Ambiguous -> {
+            val nullableToken = decision.token.takeIf { it > 0L }
+            events.add(
+                TransportEvent.LifecycleAmbiguous(
+                    peerId = endpointId,
+                    attemptToken = nullableToken,
+                    reason = decision.reason,
+                )
+            )
+            nullableToken
+        }
+    }
+    events.add(
+        TransportEvent.ConnectionInitiated(
+            PendingAuthentication(
+                peerId = endpointId,
+                unverifiedDisplayName = displayName,
+                authToken = authToken,
+                isIncoming = isIncoming,
+                attemptToken = token,
+            )
+        )
+    )
+    return events
 }
 
 internal suspend fun executeRejectWithRegistry(
@@ -753,35 +923,23 @@ class NearbyConnectionsAdapter(
         override fun onConnectionInitiated(endpointId: String, connectionInfo: ConnectionInfo) {
             if (released.get()) return
             knownEndpointNames[endpointId] = connectionInfo.endpointName
-            val decision = lifecycleRegistry.onInitiated(endpointId)
-            val token = when (decision) {
-                is EndpointLifecycleRegistry.InitiationDecision.Accepted -> decision.token
-                is EndpointLifecycleRegistry.InitiationDecision.Duplicate -> decision.token
-                is EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation -> decision.token
-                is EndpointLifecycleRegistry.InitiationDecision.Ambiguous -> {
-                    controlEmitter.emit(
-                        TransportEvent.ErrorOccurred(
-                            "Ambiguous endpoint lifecycle for temporary peer: ${decision.reason}"
-                        ),
-                        label = "AmbiguousEndpointLifecycle",
-                    )
-                    decision.token
-                }
-            }
-            // Never auto-accept. Emit authenticationDigits so SessionController can enforce
-            // quarantine upgrade/rejection or mutual confirmation.
-            controlEmitter.emit(
-                TransportEvent.ConnectionInitiated(
-                    PendingAuthentication(
-                        peerId = endpointId,
-                        unverifiedDisplayName = connectionInfo.endpointName,
-                        authToken = connectionInfo.authenticationDigits,
-                        isIncoming = connectionInfo.isIncomingConnection,
-                        attemptToken = token,
-                    )
-                ),
-                label = "ConnectionInitiated",
+            // Never auto-accept. Emit structured ambiguity (if any) before ConnectionInitiated
+            // so SessionController marks AMBIGUOUS_BLOCKED before handling the initiation event.
+            val events = resolveInitiationEvents(
+                registry = lifecycleRegistry,
+                endpointId = endpointId,
+                displayName = connectionInfo.endpointName,
+                authToken = connectionInfo.authenticationDigits,
+                isIncoming = connectionInfo.isIncomingConnection,
             )
+            events.forEach { event ->
+                val label = when (event) {
+                    is TransportEvent.LifecycleAmbiguous -> "LifecycleAmbiguous"
+                    is TransportEvent.ConnectionInitiated -> "ConnectionInitiated"
+                    else -> "LifecycleEvent"
+                }
+                controlEmitter.emit(event, label = label)
+            }
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
