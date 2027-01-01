@@ -1180,6 +1180,31 @@ class SessionController(
                         operations = existing.operations + (command.opId to settledOp),
                         state = CleanupState.AMBIGUOUS_BLOCKED,
                     )
+                    if (command.result.isFailure) {
+                        val error = command.result.exceptionOrNull()
+                        val message = "Teardown failed for AMBIGUOUS_BLOCKED endpoint ${command.peerId}: ${error?.message ?: "unknown"}."
+                        _state.update { current ->
+                            appendLog(
+                                current.copy(
+                                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                    ambiguousPeerIds = currentAmbiguousPeerIds(),
+                                    errorMessage = current.errorMessage ?: message,
+                                ),
+                                message,
+                                isError = true,
+                            )
+                        }
+                    } else {
+                        _state.update { current ->
+                            appendLog(
+                                current.copy(
+                                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                    ambiguousPeerIds = currentAmbiguousPeerIds(),
+                                ),
+                                "Teardown RPC completed for AMBIGUOUS_BLOCKED endpoint ${command.peerId}; quarantine retained.",
+                            )
+                        }
+                    }
                     return
                 }
 
@@ -1394,38 +1419,12 @@ class SessionController(
                 }
                 if (ambiguousPeers.isNotEmpty()) {
                     ambiguousPeers.forEach { ambiguousPeerId ->
-                        val (cleanupId, opId) = beginEndpointCleanup(
+                        scheduleAmbiguousEndpointTeardown(
                             peerId = ambiguousPeerId,
-                            attemptToken = null,
-                            reason = CleanupReason.ESTABLISHED_DISCONNECT,
                             opKind = CleanupOpKind.DISCONNECT,
-                        )
-                        launchTransportCall {
-                            val result = runTransportCatching {
-                                transport.disconnectFromPeer(ambiguousPeerId, expectedAttemptToken = null)
-                            }
-                            if (!closeRequested.get()) {
-                                enqueueControlOrFailClosed(
-                                    Command.EndpointCleanupRpcFinished(
-                                        cleanupId = cleanupId,
-                                        opId = opId,
-                                        peerId = ambiguousPeerId,
-                                        result = result,
-                                        observedTokenAfterRpc = transport.observedAttemptToken(ambiguousPeerId),
-                                    ),
-                                    reason = "Control queue saturated during ambiguous endpoint disconnect.",
-                                )
-                            }
-                        }
-                    }
-                    _state.update { current ->
-                        activeSessionErrorMessage = null
-                        appendLog(
-                            current.copy(
-                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
-                                statusMessage = "Teardown requested for ambiguous endpoint(s); reuse remains blocked.",
-                            ),
-                            "Requested disconnectFromPeer for AMBIGUOUS_BLOCKED endpoint(s); keeping ambiguous quarantine.",
+                            statusMessage = "Teardown requested for ambiguous endpoint(s); reuse remains blocked.",
+                            logMessage = "Requested disconnectFromPeer for AMBIGUOUS_BLOCKED endpoint $ambiguousPeerId; keeping ambiguous quarantine.",
+                            duplicateLogMessage = "Teardown already in flight for AMBIGUOUS_BLOCKED endpoint $ambiguousPeerId; skipped duplicate disconnect.",
                         )
                     }
                     return
@@ -1514,43 +1513,13 @@ class SessionController(
             }
 
             is Command.DisconnectAmbiguousEndpoint -> {
-                val existing = cleaningUpEndpoints[command.peerId]
-                if (existing == null || existing.state != CleanupState.AMBIGUOUS_BLOCKED) {
-                    return
-                }
-                val (cleanupId, opId) = beginEndpointCleanup(
+                scheduleAmbiguousEndpointTeardown(
                     peerId = command.peerId,
-                    attemptToken = null,
-                    reason = CleanupReason.ESTABLISHED_DISCONNECT,
                     opKind = CleanupOpKind.DISCONNECT,
+                    statusMessage = "Teardown requested for ambiguous endpoint; reuse remains blocked.",
+                    logMessage = "Requested explicit teardown for AMBIGUOUS_BLOCKED endpoint ${command.peerId}; keeping ambiguous quarantine.",
+                    duplicateLogMessage = "Teardown already in flight for AMBIGUOUS_BLOCKED endpoint ${command.peerId}; skipped duplicate disconnect.",
                 )
-                _state.update { current ->
-                    appendLog(
-                        current.copy(
-                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
-                            ambiguousPeerIds = currentAmbiguousPeerIds(),
-                            statusMessage = "Teardown requested for ambiguous endpoint; reuse remains blocked.",
-                        ),
-                        "Requested explicit teardown for AMBIGUOUS_BLOCKED endpoint ${command.peerId}; keeping ambiguous quarantine.",
-                    )
-                }
-                launchTransportCall {
-                    val result = runTransportCatching {
-                        transport.disconnectFromPeer(command.peerId, expectedAttemptToken = null)
-                    }
-                    if (!closeRequested.get()) {
-                        enqueueControlOrFailClosed(
-                            Command.EndpointCleanupRpcFinished(
-                                cleanupId = cleanupId,
-                                opId = opId,
-                                peerId = command.peerId,
-                                result = result,
-                                observedTokenAfterRpc = transport.observedAttemptToken(command.peerId),
-                            ),
-                            reason = "Control queue saturated during ambiguous endpoint disconnect.",
-                        )
-                    }
-                }
             }
 
             is Command.TransportEventReceived -> {
@@ -2096,18 +2065,83 @@ class SessionController(
         }
     }
 
+    private fun hasPendingDisconnectOp(cleanup: EndpointCleanup): Boolean =
+        cleanup.operations.values.any { op ->
+            !op.completedSuccessfully &&
+                !op.failed &&
+                (op.kind == CleanupOpKind.DISCONNECT ||
+                    op.kind == CleanupOpKind.LATE_ESTABLISHED_DISCONNECT ||
+                    op.kind == CleanupOpKind.PRE_INIT_DISCONNECT)
+        }
+
+    private fun scheduleAmbiguousEndpointTeardown(
+        peerId: String,
+        opKind: CleanupOpKind,
+        statusMessage: String,
+        logMessage: String,
+        duplicateLogMessage: String,
+    ) {
+        val existing = cleaningUpEndpoints[peerId]
+        if (existing == null || existing.state != CleanupState.AMBIGUOUS_BLOCKED) {
+            return
+        }
+        if (hasPendingDisconnectOp(existing)) {
+            _state.update { state ->
+                appendLog(state, duplicateLogMessage)
+            }
+            return
+        }
+        val (cleanupId, opId) = beginEndpointCleanup(
+            peerId = peerId,
+            attemptToken = null,
+            reason = CleanupReason.ESTABLISHED_DISCONNECT,
+            opKind = opKind,
+        )
+        _state.update { current ->
+            appendLog(
+                current.copy(
+                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    ambiguousPeerIds = currentAmbiguousPeerIds(),
+                    statusMessage = statusMessage,
+                ),
+                logMessage,
+            )
+        }
+        launchTransportCall {
+            val result = runTransportCatching {
+                transport.disconnectFromPeer(peerId, expectedAttemptToken = null)
+            }
+            if (!closeRequested.get()) {
+                enqueueControlOrFailClosed(
+                    Command.EndpointCleanupRpcFinished(
+                        cleanupId = cleanupId,
+                        opId = opId,
+                        peerId = peerId,
+                        result = result,
+                        observedTokenAfterRpc = transport.observedAttemptToken(peerId),
+                    ),
+                    reason = "Control queue saturated during ambiguous endpoint disconnect.",
+                )
+            }
+        }
+    }
+
     private fun handleConnectionEstablishedDuringQuarantine(
         event: TransportEvent.ConnectionEstablished,
         cleanup: EndpointCleanup,
     ) {
         val peerId = event.peer.peerId
         if (cleanup.state == CleanupState.AMBIGUOUS_BLOCKED) {
-            _state.update { state ->
-                appendLog(
-                    state,
-                    "Ignored late ConnectionEstablished for AMBIGUOUS_BLOCKED endpoint (token=${event.attemptToken}).",
-                )
-            }
+            // Do NOT ignore late ConnectionEstablished on an ambiguous endpoint: schedule explicit
+            // teardown with expectedAttemptToken = null while preserving AMBIGUOUS_BLOCKED and
+            // avoiding duplicate concurrent disconnect operations while one is already pending.
+            scheduleAmbiguousEndpointTeardown(
+                peerId = peerId,
+                opKind = CleanupOpKind.LATE_ESTABLISHED_DISCONNECT,
+                statusMessage = "Late connection observed for ambiguous endpoint; teardown requested and reuse remains blocked.",
+                logMessage = "Late ConnectionEstablished for AMBIGUOUS_BLOCKED endpoint (disposition=${event.disposition}, token=${event.attemptToken}); scheduling teardown with null token and retaining quarantine.",
+                duplicateLogMessage = "Late ConnectionEstablished for AMBIGUOUS_BLOCKED endpoint (token=${event.attemptToken}); teardown already in flight, skipping duplicate disconnect.",
+            )
             return
         }
 
