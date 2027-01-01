@@ -183,6 +183,7 @@ internal class EndpointLifecycleRegistry {
         data object AlreadyRetired : CancellationStart
         data class TokenMismatch(val currentToken: Long) : CancellationStart
         data class Ambiguous(val opId: Long?, val token: Long?) : CancellationStart
+        data class AmbiguousDisconnectPermitted(val opId: Long, val token: Long?) : CancellationStart
     }
 
     sealed interface CancelCompletionOutcome {
@@ -246,7 +247,11 @@ internal class EndpointLifecycleRegistry {
         }
     }
 
-    fun beginCancellation(endpointId: String, expectedToken: Long? = null): CancellationStart = synchronized(lock) {
+    fun beginCancellation(
+        endpointId: String,
+        expectedToken: Long? = null,
+        allowWhenAmbiguous: Boolean = false,
+    ): CancellationStart = synchronized(lock) {
         val existing = records[endpointId]
         if (existing == null) {
             // Do not let a late cancellation targeting a known retired lifecycle recreate a record.
@@ -263,6 +268,17 @@ internal class EndpointLifecycleRegistry {
             return CancellationStart.Armed(opId = opId, token = null)
         }
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
+            if (allowWhenAmbiguous) {
+                // Permit explicit teardown RPC without weakening ambiguity or retiring the record.
+                val opId = nextCancellationOpId++
+                records[endpointId] = existing.copy(
+                    activeCancellationIds = existing.activeCancellationIds + opId,
+                )
+                return CancellationStart.AmbiguousDisconnectPermitted(
+                    opId = opId,
+                    token = existing.token.takeIf { it > 0L },
+                )
+            }
             return CancellationStart.Ambiguous(opId = null, token = existing.token.takeIf { it > 0L })
         }
         if (expectedToken != null && existing.token != expectedToken) {
@@ -284,6 +300,13 @@ internal class EndpointLifecycleRegistry {
     ): CancelCompletionOutcome = synchronized(lock) {
         val existing = records[endpointId] ?: return CancelCompletionOutcome.AlreadyCleared
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
+            // Never retire or leave AMBIGUOUS_BLOCKED; only remove the settled teardown opId so
+            // repeated user disconnects cannot grow activeCancellationIds without bound.
+            if (opId in existing.activeCancellationIds) {
+                records[endpointId] = existing.copy(
+                    activeCancellationIds = existing.activeCancellationIds - opId,
+                )
+            }
             return CancelCompletionOutcome.Ambiguous(existing.token)
         }
         if (expectedToken != null && existing.token != expectedToken) {
@@ -357,6 +380,11 @@ internal class EndpointLifecycleRegistry {
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
             return existing.token.takeIf { it > 0L }
         }
+        if (existing.phase == EndpointLifecyclePhase.REQUESTING && !existing.cancellationInFlight) {
+            // An untagged terminal callback carrying no attempt identity must NOT retire an
+            // uninitiated REQUESTING reservation or allow a duplicate outgoing request.
+            return null
+        }
         if (existing.cancellationInFlight) {
             // Preserve lifecycle identity until the pending cancellation RPC finishes too.
             records[endpointId] = existing.copy(terminalObserved = true)
@@ -364,6 +392,41 @@ internal class EndpointLifecycleRegistry {
         }
         records.remove(endpointId)
         return existing.token.takeIf { it > 0L }
+    }
+
+    /**
+     * Validates that [acceptConnection] is allowed strictly for the currently active,
+     * uncancelled, unambiguous [EndpointLifecyclePhase.INITIATED] lifecycle matching
+     * [expectedToken]. Fails closed on null, mismatched, cancelling, or ambiguous tokens.
+     */
+    fun checkAcceptAllowed(endpointId: String, expectedToken: Long?): Result<Unit> = synchronized(lock) {
+        val existing = records[endpointId]
+            ?: return Result.failure(
+                IllegalStateException(
+                    "Blocked acceptConnection for endpoint $endpointId: no active initiated lifecycle."
+                )
+            )
+        if (existing.phase != EndpointLifecyclePhase.INITIATED ||
+            existing.cancellationInFlight ||
+            existing.terminalObserved
+        ) {
+            return Result.failure(
+                IllegalStateException(
+                    "Blocked acceptConnection for endpoint $endpointId: lifecycle not eligible " +
+                        "(phase=${existing.phase}, token=${existing.token}, activeCancelOps=${existing.activeCancellationIds.size}, " +
+                        "terminalObserved=${existing.terminalObserved})."
+                )
+            )
+        }
+        if (expectedToken == null || existing.token <= 0L || existing.token != expectedToken) {
+            return Result.failure(
+                IllegalStateException(
+                    "Blocked acceptConnection for endpoint $endpointId: attempt token mismatch " +
+                        "($expectedToken vs ${existing.token})."
+                )
+            )
+        }
+        return Result.success(Unit)
     }
 
     /**
@@ -467,6 +530,19 @@ internal suspend fun executeRequestConnectionWithRegistry(
     return result
 }
 
+internal suspend fun executeAcceptWithRegistry(
+    registry: EndpointLifecycleRegistry,
+    peerId: String,
+    expectedAttemptToken: Long?,
+    invokeAccept: suspend () -> Unit,
+): Result<Unit> {
+    val allowed = registry.checkAcceptAllowed(peerId, expectedAttemptToken)
+    if (allowed.isFailure) {
+        return allowed
+    }
+    return runTransportCatching { invokeAccept() }
+}
+
 internal suspend fun executeRejectWithRegistry(
     registry: EndpointLifecycleRegistry,
     peerId: String,
@@ -500,9 +576,14 @@ internal suspend fun executeDisconnectWithRegistry(
     invokeDisconnect: suspend () -> Unit,
     onFinished: () -> Unit = {},
 ) {
-    val start = registry.beginCancellation(peerId, expectedToken = expectedAttemptToken)
+    val start = registry.beginCancellation(
+        peerId,
+        expectedToken = expectedAttemptToken,
+        allowWhenAmbiguous = true,
+    )
     val (opId, trackedToken) = when (start) {
         is EndpointLifecycleRegistry.CancellationStart.Armed -> start.opId to (expectedAttemptToken ?: start.token)
+        is EndpointLifecycleRegistry.CancellationStart.AmbiguousDisconnectPermitted -> start.opId to null
         EndpointLifecycleRegistry.CancellationStart.AlreadyRetired -> {
             onFinished()
             return
@@ -859,14 +940,18 @@ class NearbyConnectionsAdapter(
         )
     }
 
-    override suspend fun acceptConnection(peerId: String): Result<Unit> {
+    override suspend fun acceptConnection(peerId: String, expectedAttemptToken: Long?): Result<Unit> {
         if (released.get()) return releasedFailure()
-        return runTransportCatching {
-            connectionsClient
-                .acceptConnection(peerId, payloadCallback)
-                .awaitResult()
-            Unit
-        }
+        return executeAcceptWithRegistry(
+            registry = lifecycleRegistry,
+            peerId = peerId,
+            expectedAttemptToken = expectedAttemptToken,
+            invokeAccept = {
+                connectionsClient
+                    .acceptConnection(peerId, payloadCallback)
+                    .awaitResult()
+            },
+        )
     }
 
     override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?): Result<Unit> {

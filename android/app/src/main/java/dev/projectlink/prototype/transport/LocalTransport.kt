@@ -161,7 +161,7 @@ interface LocalTransport {
     suspend fun stopDiscovery()
 
     suspend fun requestConnection(localDisplayName: String, peerId: String): Result<Unit>
-    suspend fun acceptConnection(peerId: String): Result<Unit>
+    suspend fun acceptConnection(peerId: String, expectedAttemptToken: Long? = null): Result<Unit>
     suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long? = null): Result<Unit>
 
     suspend fun sendBytes(peerId: String, bytes: ByteArray): Result<Long>

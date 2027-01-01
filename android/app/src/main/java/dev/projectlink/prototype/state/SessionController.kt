@@ -728,14 +728,20 @@ class SessionController(
                 else -> CleanupOpKind.PRE_INIT_DISCONNECT
             }
             val (cleanupId, opId) = beginEndpointCleanup(peerId, token, cleanupReason, cleanupOpKind)
-            cleaningUpEndpoints[peerId] = EndpointCleanup(
-                cleanupId = cleanupId,
-                peerId = peerId,
-                attemptToken = token,
-                reason = cleanupReason,
-                state = CleanupState.FAILED,
-                operations = mapOf(opId to CleanupOpRecord(opId, cleanupOpKind, failed = true)),
-            )
+            val current = cleaningUpEndpoints[peerId]
+            if (current != null) {
+                val failedOp = current.operations[opId]?.copy(failed = true)
+                    ?: CleanupOpRecord(opId, cleanupOpKind, failed = true)
+                cleaningUpEndpoints[peerId] = current.copy(
+                    cleanupId = cleanupId,
+                    state = if (current.state == CleanupState.AMBIGUOUS_BLOCKED) {
+                        CleanupState.AMBIGUOUS_BLOCKED
+                    } else {
+                        CleanupState.FAILED
+                    },
+                    operations = current.operations + (opId to failedOp),
+                )
+            }
         }
 
         _state.update { current ->
@@ -934,6 +940,36 @@ class SessionController(
                 }
                 val pending = _state.value.pendingAuthentication ?: return
                 if (pending.peerId != attempt.peerId) return
+                if (!tokensMatch(attempt.transportAttemptToken, pending.attemptToken)) {
+                    _state.update { current ->
+                        appendLog(
+                            current,
+                            "Refused accept: pending authentication token did not match active attempt.",
+                            isError = true,
+                        )
+                    }
+                    return
+                }
+                if (cleaningUpEndpoints.containsKey(attempt.peerId)) {
+                    cancelTimeoutForAttempt(attempt.id)
+                    activeAttempt = null
+                    val message = "Cannot accept connection while endpoint cleanup is active."
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(
+                                pendingAuthentication = null,
+                                localAcceptedAuth = false,
+                                requestingPeerId = null,
+                                statusMessage = message,
+                                errorMessage = current.errorMessage ?: message,
+                            ),
+                            "Blocked AcceptPendingAuthentication for quarantined endpoint (${cleaningUpEndpoints[attempt.peerId]?.state}).",
+                            isError = true,
+                        )
+                    }
+                    return
+                }
 
                 val acceptedAttempt = attempt.copy(localAccepted = true)
                 activeAttempt = acceptedAttempt
@@ -956,7 +992,10 @@ class SessionController(
 
                 launchTransportCall {
                     val result = runTransportCatching {
-                        transport.acceptConnection(acceptedAttempt.peerId)
+                        transport.acceptConnection(
+                            acceptedAttempt.peerId,
+                            expectedAttemptToken = acceptedAttempt.transportAttemptToken,
+                        )
                     }.fold(
                         onSuccess = { it },
                         onFailure = { Result.failure(it) },
@@ -1051,6 +1090,16 @@ class SessionController(
                     return
                 }
                 if (existing.state == CleanupState.AMBIGUOUS_BLOCKED) {
+                    // Preserve operation outcome inside the ambiguous lineage without leaving AMBIGUOUS_BLOCKED.
+                    val settledOp = if (command.result.isSuccess) {
+                        opRecord.copy(completedSuccessfully = true)
+                    } else {
+                        opRecord.copy(failed = true)
+                    }
+                    cleaningUpEndpoints[command.peerId] = existing.copy(
+                        operations = existing.operations + (command.opId to settledOp),
+                        state = CleanupState.AMBIGUOUS_BLOCKED,
+                    )
                     return
                 }
 
@@ -1256,9 +1305,55 @@ class SessionController(
             Command.Disconnect -> {
                 val hadConnectedPeer = _state.value.connectedPeer != null
                 val priorAttempt = activeAttempt
+                val ambiguousPeers = if (!hadConnectedPeer && priorAttempt == null) {
+                    cleaningUpEndpoints.entries
+                        .filter { it.value.state == CleanupState.AMBIGUOUS_BLOCKED }
+                        .map { it.key }
+                } else {
+                    emptyList()
+                }
+                if (ambiguousPeers.isNotEmpty()) {
+                    ambiguousPeers.forEach { ambiguousPeerId ->
+                        val (cleanupId, opId) = beginEndpointCleanup(
+                            peerId = ambiguousPeerId,
+                            attemptToken = null,
+                            reason = CleanupReason.ESTABLISHED_DISCONNECT,
+                            opKind = CleanupOpKind.DISCONNECT,
+                        )
+                        launchTransportCall {
+                            val result = runTransportCatching {
+                                transport.disconnectFromPeer(ambiguousPeerId, expectedAttemptToken = null)
+                            }
+                            if (!closeRequested.get()) {
+                                enqueueControlOrFailClosed(
+                                    Command.EndpointCleanupRpcFinished(
+                                        cleanupId = cleanupId,
+                                        opId = opId,
+                                        peerId = ambiguousPeerId,
+                                        result = result,
+                                        observedTokenAfterRpc = transport.observedAttemptToken(ambiguousPeerId),
+                                    ),
+                                    reason = "Control queue saturated during ambiguous endpoint disconnect.",
+                                )
+                            }
+                        }
+                    }
+                    _state.update { current ->
+                        activeSessionErrorMessage = null
+                        appendLog(
+                            current.copy(
+                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                statusMessage = "Teardown requested for ambiguous endpoint(s); reuse remains blocked.",
+                            ),
+                            "Requested disconnectFromPeer for AMBIGUOUS_BLOCKED endpoint(s); keeping ambiguous quarantine.",
+                        )
+                    }
+                    return
+                }
                 val peerId = _state.value.connectedPeer?.peerId ?: priorAttempt?.peerId
                 val adapterObservedToken = if (peerId != null) transport.observedAttemptToken(peerId) else null
                 val token = activeTransportAttemptToken ?: priorAttempt?.transportAttemptToken ?: adapterObservedToken
+                val peerIsAmbiguous = peerId != null && cleaningUpEndpoints[peerId]?.state == CleanupState.AMBIGUOUS_BLOCKED
                 cancelAnyTimeout()
                 activeAttempt = null
                 clearPingSession()
@@ -1269,14 +1364,15 @@ class SessionController(
                     adapterObservedToken != null -> CleanupReason.POST_INITIATION_CANCEL
                     else -> CleanupReason.PRE_INITIATION_CANCEL
                 }
-                val cleanupOpKind = when (cleanupReason) {
-                    CleanupReason.ESTABLISHED_DISCONNECT -> CleanupOpKind.DISCONNECT
-                    CleanupReason.PENDING_AUTH_REJECT -> CleanupOpKind.REJECT
-                    CleanupReason.POST_INITIATION_CANCEL -> CleanupOpKind.DISCONNECT
-                    CleanupReason.PRE_INITIATION_CANCEL -> CleanupOpKind.PRE_INIT_DISCONNECT
+                val cleanupOpKind = when {
+                    peerIsAmbiguous -> CleanupOpKind.DISCONNECT
+                    cleanupReason == CleanupReason.ESTABLISHED_DISCONNECT -> CleanupOpKind.DISCONNECT
+                    cleanupReason == CleanupReason.PENDING_AUTH_REJECT -> CleanupOpKind.REJECT
+                    cleanupReason == CleanupReason.POST_INITIATION_CANCEL -> CleanupOpKind.DISCONNECT
+                    else -> CleanupOpKind.PRE_INIT_DISCONNECT
                 }
                 val ids = if (peerId != null) {
-                    beginEndpointCleanup(peerId = peerId, attemptToken = token, reason = cleanupReason, opKind = cleanupOpKind)
+                    beginEndpointCleanup(peerId = peerId, attemptToken = if (peerIsAmbiguous) null else token, reason = cleanupReason, opKind = cleanupOpKind)
                 } else {
                     null
                 }
@@ -1293,6 +1389,7 @@ class SessionController(
                             lastPongRoundTripMs = null,
                             pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
                             statusMessage = when {
+                                peerIsAmbiguous -> "Teardown requested for ambiguous endpoint; reuse remains blocked."
                                 peerId != null && cleanupReason == CleanupReason.PRE_INITIATION_CANCEL ->
                                     "Disconnected locally; callback drainage unproven."
                                 peerId != null ->
@@ -1311,13 +1408,13 @@ class SessionController(
                 if (peerId != null && ids != null) {
                     val (cleanupId, opId) = ids
                     launchTransportCall {
-                        val result = if (cleanupReason == CleanupReason.PENDING_AUTH_REJECT) {
+                        val result = if (!peerIsAmbiguous && cleanupReason == CleanupReason.PENDING_AUTH_REJECT) {
                             runTransportCatching {
                                 transport.rejectConnection(peerId, expectedAttemptToken = token)
                             }.fold(onSuccess = { it }, onFailure = { Result.failure(it) })
                         } else {
                             runTransportCatching {
-                                transport.disconnectFromPeer(peerId, expectedAttemptToken = token)
+                                transport.disconnectFromPeer(peerId, expectedAttemptToken = if (peerIsAmbiguous) null else token)
                             }
                         }
                         if (!closeRequested.get()) {
@@ -1693,13 +1790,15 @@ class SessionController(
             null
         }
         if (outgoingAttempt != null) {
-            cancelTimeoutForAttempt(outgoingAttempt.id)
-            activeAttempt = null
+            cancelOutgoingAttemptWithTrackedCleanup(
+                attempt = outgoingAttempt,
+                statusMessage = if (logStopped) "Discovery stopped; cancelling outgoing request." else null,
+                logMessage = "Stop Discovery cancelled outgoing request via tracked pre-initiation cleanup.",
+            )
         }
         _state.update { current ->
             val updated = current.copy(
                 isDiscovering = false,
-                requestingPeerId = if (outgoingAttempt != null) null else current.requestingPeerId,
                 discoveredPeers = emptyList(),
                 statusMessage = if (logStopped) "Discovery stopped." else current.statusMessage,
             )
@@ -1709,6 +1808,60 @@ class SessionController(
             return
         }
         launchStopDiscovery(gen)
+    }
+
+    private fun cancelOutgoingAttemptWithTrackedCleanup(
+        attempt: ConnectionAttempt,
+        statusMessage: String?,
+        logMessage: String,
+    ) {
+        cancelTimeoutForAttempt(attempt.id)
+        activeAttempt = null
+        val adapterObservedToken = transport.observedAttemptToken(attempt.peerId)
+        val cleanupReason = if (adapterObservedToken != null) {
+            CleanupReason.POST_INITIATION_CANCEL
+        } else {
+            CleanupReason.PRE_INITIATION_CANCEL
+        }
+        val cleanupToken = attempt.transportAttemptToken ?: adapterObservedToken
+        val cleanupOpKind = if (cleanupReason == CleanupReason.POST_INITIATION_CANCEL) {
+            CleanupOpKind.DISCONNECT
+        } else {
+            CleanupOpKind.PRE_INIT_DISCONNECT
+        }
+        val (cleanupId, opId) = beginEndpointCleanup(
+            peerId = attempt.peerId,
+            attemptToken = cleanupToken,
+            reason = cleanupReason,
+            opKind = cleanupOpKind,
+        )
+        _state.update { current ->
+            appendLog(
+                current.copy(
+                    requestingPeerId = null,
+                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    statusMessage = statusMessage ?: current.statusMessage,
+                ),
+                logMessage,
+            )
+        }
+        launchTransportCall {
+            val result = runTransportCatching {
+                transport.disconnectFromPeer(attempt.peerId, expectedAttemptToken = cleanupToken)
+            }
+            if (!closeRequested.get()) {
+                enqueueControlOrFailClosed(
+                    Command.EndpointCleanupRpcFinished(
+                        cleanupId = cleanupId,
+                        opId = opId,
+                        peerId = attempt.peerId,
+                        result = result,
+                        observedTokenAfterRpc = transport.observedAttemptToken(attempt.peerId),
+                    ),
+                    reason = "Control queue saturated during outgoing-request cancellation.",
+                )
+            }
+        }
     }
 
     private fun launchStopDiscovery(gen: Long) {
@@ -1933,6 +2086,13 @@ class SessionController(
         }
     }
 
+    private fun cleanupReasonPriority(reason: CleanupReason): Int = when (reason) {
+        CleanupReason.PRE_INITIATION_CANCEL -> 1
+        CleanupReason.PENDING_AUTH_REJECT -> 2
+        CleanupReason.POST_INITIATION_CANCEL -> 3
+        CleanupReason.ESTABLISHED_DISCONNECT -> 4
+    }
+
     private fun beginEndpointCleanup(
         peerId: String,
         attemptToken: Long?,
@@ -1941,13 +2101,42 @@ class SessionController(
     ): Pair<Long, Long> {
         val cleanupId = nextCleanupId++
         val opId = nextCleanupOpId++
+        val existing = cleaningUpEndpoints[peerId]
+        if (existing == null) {
+            cleaningUpEndpoints[peerId] = EndpointCleanup(
+                cleanupId = cleanupId,
+                peerId = peerId,
+                attemptToken = attemptToken,
+                reason = reason,
+                state = CleanupState.AWAITING_RPC_AND_CALLBACK,
+                operations = mapOf(opId to CleanupOpRecord(opId, opKind)),
+            )
+            return cleanupId to opId
+        }
+        // Preserve existing cleanup lineage: never drop pending/failed ops or weaken AMBIGUOUS_BLOCKED.
+        val tokensConflict = existing.attemptToken != null &&
+            attemptToken != null &&
+            existing.attemptToken != attemptToken
+        val mergedOps = existing.operations + (opId to CleanupOpRecord(opId, opKind))
+        val mergedToken = existing.attemptToken ?: attemptToken
+        val mergedReason = if (cleanupReasonPriority(reason) >= cleanupReasonPriority(existing.reason)) {
+            reason
+        } else {
+            existing.reason
+        }
+        val mergedState = when {
+            existing.state == CleanupState.AMBIGUOUS_BLOCKED || tokensConflict -> CleanupState.AMBIGUOUS_BLOCKED
+            existing.hasFailedOperations -> CleanupState.FAILED
+            else -> CleanupState.AWAITING_RPC_AND_CALLBACK
+        }
         cleaningUpEndpoints[peerId] = EndpointCleanup(
             cleanupId = cleanupId,
             peerId = peerId,
-            attemptToken = attemptToken,
-            reason = reason,
-            state = CleanupState.AWAITING_RPC_AND_CALLBACK,
-            operations = mapOf(opId to CleanupOpRecord(opId, opKind)),
+            attemptToken = mergedToken,
+            reason = mergedReason,
+            state = mergedState,
+            operations = mergedOps,
+            terminalConfirmed = false,
         )
         return cleanupId to opId
     }
@@ -2082,16 +2271,11 @@ class SessionController(
             is TransportEvent.PeerLost -> {
                 val lostOutgoingAttempt = activeAttempt
                     ?.takeIf { it.kind == AttemptKind.OUTGOING_REQUEST && it.peerId == event.peerId }
-                if (lostOutgoingAttempt != null) {
-                    cancelTimeoutForAttempt(lostOutgoingAttempt.id)
-                    activeAttempt = null
-                }
                 _state.update { current ->
                     val updated = current.discoveredPeers.filterNot { it.id == event.peerId }
                     appendLog(
                         current.copy(
                             discoveredPeers = updated,
-                            requestingPeerId = if (lostOutgoingAttempt != null) null else current.requestingPeerId,
                             statusMessage = if (lostOutgoingAttempt != null) {
                                 "Nearby device disappeared before connecting."
                             } else {
@@ -2103,6 +2287,13 @@ class SessionController(
                         } else {
                             "Peer left range."
                         },
+                    )
+                }
+                if (lostOutgoingAttempt != null) {
+                    cancelOutgoingAttemptWithTrackedCleanup(
+                        attempt = lostOutgoingAttempt,
+                        statusMessage = "Nearby device disappeared before connecting.",
+                        logMessage = "PeerLost cancelled outgoing request via tracked pre-initiation cleanup.",
                     )
                 }
             }
@@ -2193,6 +2384,30 @@ class SessionController(
             }
 
             is TransportEvent.ConnectionEstablished -> {
+                // Cleanup ALWAYS takes priority over normal accepted-session processing.
+                val quarantinedCleanup = cleaningUpEndpoints[event.peer.peerId]
+                if (quarantinedCleanup != null) {
+                    val staleAttempt = activeAttempt?.takeIf { it.peerId == event.peer.peerId }
+                    if (staleAttempt != null) {
+                        cancelTimeoutForAttempt(staleAttempt.id)
+                        activeAttempt = null
+                    }
+                    _state.update { state ->
+                        if (state.pendingAuthentication?.peerId == event.peer.peerId ||
+                            state.requestingPeerId == event.peer.peerId
+                        ) {
+                            state.copy(
+                                requestingPeerId = if (state.requestingPeerId == event.peer.peerId) null else state.requestingPeerId,
+                                pendingAuthentication = if (state.pendingAuthentication?.peerId == event.peer.peerId) null else state.pendingAuthentication,
+                                localAcceptedAuth = if (state.pendingAuthentication?.peerId == event.peer.peerId) false else state.localAcceptedAuth,
+                            )
+                        } else {
+                            state
+                        }
+                    }
+                    handleConnectionEstablishedDuringQuarantine(event, quarantinedCleanup)
+                    return
+                }
                 val attempt = activeAttempt
                 val matchesAcceptedPending =
                     _state.value.connectedPeer == null &&
@@ -2202,11 +2417,6 @@ class SessionController(
                         attempt.localAccepted &&
                         attemptTokenMatchesForAuth(attempt.transportAttemptToken, event.attemptToken)
                 if (!matchesAcceptedPending) {
-                    val quarantinedCleanup = cleaningUpEndpoints[event.peer.peerId]
-                    if (quarantinedCleanup != null) {
-                        handleConnectionEstablishedDuringQuarantine(event, quarantinedCleanup)
-                        return
-                    }
                     val isUnconfirmedCurrentAttempt =
                         attempt != null &&
                             attempt.kind == AttemptKind.AUTHENTICATION &&
@@ -2448,7 +2658,9 @@ class SessionController(
     private fun attemptTokenMatchesForAttempt(attempt: ConnectionAttempt, actual: Long?): Boolean {
         return when (attempt.kind) {
             AttemptKind.AUTHENTICATION -> attemptTokenMatchesForAuth(attempt.transportAttemptToken, actual)
-            AttemptKind.OUTGOING_REQUEST -> actual == null || attempt.transportAttemptToken == actual
+            // Uninitiated outgoing requests carry no attempt identity; ambiguous/untagged terminal
+            // callbacks must NOT clear the outgoing attempt or unlock a duplicate request.
+            AttemptKind.OUTGOING_REQUEST -> false
         }
     }
 

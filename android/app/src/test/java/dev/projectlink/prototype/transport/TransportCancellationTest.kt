@@ -3,6 +3,7 @@ package dev.projectlink.prototype.transport
 import dev.projectlink.prototype.nearby.BoundedControlEventEmitter
 import dev.projectlink.prototype.nearby.EndpointLifecycleRegistry
 import dev.projectlink.prototype.nearby.awaitTaskOutcome
+import dev.projectlink.prototype.nearby.executeAcceptWithRegistry
 import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
 import dev.projectlink.prototype.nearby.executeRejectWithRegistry
 import dev.projectlink.prototype.nearby.executeRequestConnectionWithRegistry
@@ -766,5 +767,103 @@ class TransportCancellationTest {
         assertTrue(regB.hasRecord("ep-c-then-t"))
         assertEquals(initB.token, regB.onTerminal("ep-c-then-t"))
         assertFalse(regB.hasRecord("ep-c-then-t"))
+    }
+
+    // Task 3.3I.11 Finding A: acceptConnection barrier requires strictly matching active INITIATED
+    // token and blocks null, mismatched, requesting, connected, cancelling, and ambiguous states.
+    @Test
+    fun executeAcceptWithRegistry_enforcesExactInitiatedTokenAndBlocksIneligibleStates() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        var acceptInvocations = 0
+
+        // No lifecycle record -> blocked.
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", 1L) { acceptInvocations++ }.isFailure)
+        assertEquals(0, acceptInvocations)
+
+        // REQUESTING -> blocked.
+        registry.tryReserveRequest("ep-acc")
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", null) { acceptInvocations++ }.isFailure)
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", 1L) { acceptInvocations++ }.isFailure)
+        assertEquals(0, acceptInvocations)
+
+        // INITIATED -> null and wrong token blocked; exact token allowed.
+        val initiated = registry.onInitiated("ep-acc") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", null) { acceptInvocations++ }.isFailure)
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", initiated.token + 1L) { acceptInvocations++ }.isFailure)
+        assertEquals(0, acceptInvocations)
+
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", initiated.token) { acceptInvocations++ }.isSuccess)
+        assertEquals(1, acceptInvocations)
+
+        // CANCELLING -> blocked even with matching token.
+        registry.beginCancellation("ep-acc", expectedToken = initiated.token)
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc", initiated.token) { acceptInvocations++ }.isFailure)
+        assertEquals(1, acceptInvocations)
+
+        // AMBIGUOUS_BLOCKED -> blocked even with matching token.
+        val active = registry.onInitiated("ep-acc-amb") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        registry.onConnected("ep-acc-amb")
+        registry.onInitiated("ep-acc-amb")
+        assertTrue(registry.isAmbiguous("ep-acc-amb"))
+        assertTrue(executeAcceptWithRegistry(registry, "ep-acc-amb", active.token) { acceptInvocations++ }.isFailure)
+        assertEquals(1, acceptInvocations)
+    }
+
+    // Task 3.3I.11 Finding C (Tests 7 & 8): Ambiguous endpoints can still invoke real
+    // disconnectFromEndpoint() teardown while staying AMBIGUOUS_BLOCKED and refusing reuse/reject/accept.
+    @Test
+    fun ambiguousEndpoint_allowsExplicitDisconnectWithoutRetiringOrPermittingReuse() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        val init = registry.onInitiated("ep-amb-dc") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(init.token), registry.onConnected("ep-amb-dc"))
+        assertTrue(registry.onInitiated("ep-amb-dc") is EndpointLifecycleRegistry.InitiationDecision.Ambiguous)
+        assertTrue(registry.isAmbiguous("ep-amb-dc"))
+
+        var disconnectInvocations = 0
+        executeDisconnectWithRegistry(
+            registry = registry,
+            peerId = "ep-amb-dc",
+            expectedAttemptToken = null,
+            invokeDisconnect = { disconnectInvocations++ },
+        )
+        assertEquals(1, disconnectInvocations)
+        // Must remain AMBIGUOUS_BLOCKED even after disconnect RPC succeeds and onTerminal arrives.
+        assertTrue(registry.isAmbiguous("ep-amb-dc"))
+        assertEquals(init.token, registry.onTerminal("ep-amb-dc"))
+        assertTrue(registry.isAmbiguous("ep-amb-dc"))
+
+        // Reuse, accept, and reject remain strictly blocked.
+        var blockedCalls = 0
+        assertTrue(executeRequestConnectionWithRegistry(registry, "ep-amb-dc") { blockedCalls++ }.isFailure)
+        assertTrue(executeAcceptWithRegistry(registry, "ep-amb-dc", init.token) { blockedCalls++ }.isFailure)
+        assertTrue(executeRejectWithRegistry(registry, "ep-amb-dc", init.token) { blockedCalls++ }.isFailure)
+        assertEquals(0, blockedCalls)
+
+        // Repeated explicit disconnect still invokes teardown cleanly without clearing AMBIGUOUS_BLOCKED.
+        executeDisconnectWithRegistry(
+            registry = registry,
+            peerId = "ep-amb-dc",
+            expectedAttemptToken = init.token,
+            invokeDisconnect = { disconnectInvocations++ },
+        )
+        assertEquals(2, disconnectInvocations)
+        assertTrue(registry.isAmbiguous("ep-amb-dc"))
+    }
+
+    // Task 3.3I.11 Finding E (Test 10): Untagged terminal callback during REQUESTING must NOT
+    // retire the reservation or unlock a duplicate outgoing request.
+    @Test
+    fun terminalCallbackDuringRequesting_doesNotRetireReservation() = runTest {
+        val registry = EndpointLifecycleRegistry()
+        val res = registry.tryReserveRequest("ep-req-term")
+        assertTrue(res is EndpointLifecycleRegistry.RequestReservation.Reserved)
+
+        // Untagged terminal callback returns null and preserves REQUESTING.
+        assertNull(registry.onTerminal("ep-req-term"))
+        assertTrue(registry.hasRecord("ep-req-term"))
+
+        var secondCalls = 0
+        assertTrue(executeRequestConnectionWithRegistry(registry, "ep-req-term") { secondCalls++ }.isFailure)
+        assertEquals(0, secondCalls)
     }
 }

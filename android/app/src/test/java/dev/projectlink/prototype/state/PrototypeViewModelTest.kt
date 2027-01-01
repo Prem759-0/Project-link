@@ -292,10 +292,11 @@ class PrototypeViewModelTest {
         assertNull(vm.uiState.value.requestingPeerId)
         assertTrue(vm.uiState.value.statusMessage.contains("disappeared", ignoreCase = true))
 
-        // Advancing past timeout must NOT emit a bogus disconnect or timeout error.
+        // Advancing past timeout must NOT emit a second disconnect or timeout error.
+        // Task 3.3I.11 Finding B: PeerLost itself performs tracked pre-initiation teardown once.
         advanceTimeBy(15_000L)
         runCurrent()
-        assertTrue(transport.disconnectedPeers.isEmpty())
+        assertEquals(listOf("ep-vanish"), transport.disconnectedPeers)
         assertNull(vm.uiState.value.errorMessage)
     }
 
@@ -1228,7 +1229,7 @@ class PrototypeViewModelTest {
             return Result.success(Unit)
         }
 
-        override suspend fun acceptConnection(peerId: String): Result<Unit> {
+        override suspend fun acceptConnection(peerId: String, expectedAttemptToken: Long?): Result<Unit> {
             if (throwOnOperations) throw IllegalStateException("Accept boom")
             acceptedPeers.add(peerId)
             return Result.success(Unit)
