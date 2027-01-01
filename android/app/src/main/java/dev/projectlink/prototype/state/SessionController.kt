@@ -378,6 +378,7 @@ class SessionController(
                     is TransportEvent.ConnectionRejected,
                     is TransportEvent.ConnectionFailed,
                     is TransportEvent.Disconnected,
+                    is TransportEvent.LifecycleAmbiguous,
                     is TransportEvent.ErrorOccurred,
                     -> {
                         if (!enqueueControlOrFailClosed(
