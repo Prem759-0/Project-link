@@ -34,6 +34,7 @@ fun HomeScreen(
     onStartDiscovery: () -> Unit,
     onRequestPermissions: () -> Unit,
     onRefreshAvailability: () -> Unit,
+    onDisconnectAmbiguousEndpoint: (String) -> Unit = {},
 ) {
     val isAvailable = state.availability is TransportAvailability.Available
 
@@ -190,6 +191,13 @@ fun HomeScreen(
             }
         }
 
+        if (state.ambiguousPeerIds.isNotEmpty()) {
+            AmbiguousEndpointsCard(
+                ambiguousPeerIds = state.ambiguousPeerIds,
+                onDisconnectAmbiguousEndpoint = onDisconnectAmbiguousEndpoint,
+            )
+        }
+
         Text(
             text = "Status: ${state.statusMessage}",
             style = MaterialTheme.typography.bodyMedium,
@@ -309,6 +317,52 @@ private fun ThisDeviceIdentityCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AmbiguousEndpointsCard(
+    ambiguousPeerIds: Set<String>,
+    onDisconnectAmbiguousEndpoint: (String) -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Ambiguous Endpoints (Blocked)",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Text(
+                text = "Reuse is blocked for safety. You can explicitly request teardown without affecting other connections.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            ambiguousPeerIds.sorted().forEach { peerId ->
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = peerId,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    OutlinedButton(
+                        onClick = { onDisconnectAmbiguousEndpoint(peerId) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Disconnect ambiguous endpoint")
+                    }
                 }
             }
         }

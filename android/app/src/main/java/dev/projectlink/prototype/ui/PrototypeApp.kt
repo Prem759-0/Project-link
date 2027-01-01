@@ -82,12 +82,18 @@ fun PrototypeApp(
                 onStartDiscovery = { runWithPermissions(PendingNearbyAction.DISCOVER) },
                 onRequestPermissions = { runWithPermissions(PendingNearbyAction.NONE) },
                 onRefreshAvailability = { viewModel.refreshAvailability() },
+                onDisconnectAmbiguousEndpoint = { peerId ->
+                    viewModel.disconnectAmbiguousEndpoint(peerId)
+                },
             )
 
             PrototypeScreen.DISCOVERY -> DiscoveryScreen(
                 state = state,
                 onConnectToPeer = { peer -> viewModel.connectToPeer(peer) },
                 onStopDiscovery = { viewModel.stopDiscovery(returnHome = true) },
+                onDisconnectAmbiguousEndpoint = { peerId ->
+                    viewModel.disconnectAmbiguousEndpoint(peerId)
+                },
             )
 
             PrototypeScreen.AUTHENTICATION -> AuthenticationScreen(
@@ -104,6 +110,9 @@ fun PrototypeApp(
                 state = state,
                 onSendPing = { viewModel.sendPing() },
                 onDisconnect = { viewModel.disconnect() },
+                onDisconnectAmbiguousEndpoint = { peerId ->
+                    viewModel.disconnectAmbiguousEndpoint(peerId)
+                },
             )
         }
     }

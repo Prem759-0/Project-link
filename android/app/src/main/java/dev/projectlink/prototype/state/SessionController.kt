@@ -5,6 +5,7 @@ import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.protocol.TemporaryDeviceName
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.DiscoveredPeer
+import dev.projectlink.prototype.transport.EstablishmentDisposition
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransferStatus
@@ -57,6 +58,7 @@ data class SessionState(
     val errorMessage: String? = null,
     val sessionLog: List<PrototypeLogEntry> = emptyList(),
     val pendingCleanupPeerIds: Set<String> = emptySet(),
+    val ambiguousPeerIds: Set<String> = emptySet(),
     val droppedPayloadCount: Long = 0L,
     val controlOverflowed: Boolean = false,
     val isClosed: Boolean = false,
@@ -254,6 +256,7 @@ class SessionController(
         ) : Command
 
         data object Disconnect : Command
+        data class DisconnectAmbiguousEndpoint(val peerId: String) : Command
         data class TransportEventReceived(val event: TransportEvent) : Command
         data object Close : Command
     }
@@ -485,6 +488,17 @@ class SessionController(
         enqueueControlOrFailClosed(
             Command.Disconnect,
             reason = "Control queue saturated during disconnect.",
+        )
+    }
+
+    /**
+     * Explicitly requests teardown for a specific `AMBIGUOUS_BLOCKED` endpoint without affecting
+     * unrelated active sessions or clearing ambiguous quarantine.
+     */
+    fun disconnectAmbiguousEndpoint(peerId: String) {
+        enqueueControlOrFailClosed(
+            Command.DisconnectAmbiguousEndpoint(peerId),
+            reason = "Control queue saturated during ambiguous endpoint disconnect.",
         )
     }
 
@@ -769,7 +783,7 @@ class SessionController(
                     lastPingSequence = 0L,
                     lastPongSequence = null,
                     lastPongRoundTripMs = null,
-                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                     droppedPayloadCount = droppedPayloadCounter.get(),
                     controlOverflowed = true,
                     statusMessage = "Session halted safely due to control overflow.",
@@ -1121,7 +1135,7 @@ class SessionController(
                             pendingAuthentication = null,
                             localAcceptedAuth = false,
                             requestingPeerId = null,
-                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                             statusMessage = "Connection rejected locally; awaiting terminal confirmation.",
                             errorMessage = null,
                         ),
@@ -1188,7 +1202,7 @@ class SessionController(
                         activeSessionErrorMessage = null
                         appendLog(
                             current.copy(
-                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                                 errorMessage = current.errorMessage ?: message,
                             ),
                             message,
@@ -1218,7 +1232,7 @@ class SessionController(
                         )
                         _state.update { current ->
                             appendLog(
-                                current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                                 "Pre-initiation cancel RPC succeeded, but callback drainage is unproven (PRE_INITIATION_DRAIN_UNPROVEN); keeping endpoint quarantined until close/release.",
                             )
                         }
@@ -1408,7 +1422,7 @@ class SessionController(
                         activeSessionErrorMessage = null
                         appendLog(
                             current.copy(
-                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                                 statusMessage = "Teardown requested for ambiguous endpoint(s); reuse remains blocked.",
                             ),
                             "Requested disconnectFromPeer for AMBIGUOUS_BLOCKED endpoint(s); keeping ambiguous quarantine.",
@@ -1453,7 +1467,7 @@ class SessionController(
                             lastPingSequence = 0L,
                             lastPongSequence = null,
                             lastPongRoundTripMs = null,
-                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                             statusMessage = when {
                                 peerIsAmbiguous -> "Teardown requested for ambiguous endpoint; reuse remains blocked."
                                 peerId != null && cleanupReason == CleanupReason.PRE_INITIATION_CANCEL ->
@@ -1495,6 +1509,46 @@ class SessionController(
                                 reason = "Control queue saturated during disconnect cleanup.",
                             )
                         }
+                    }
+                }
+            }
+
+            is Command.DisconnectAmbiguousEndpoint -> {
+                val existing = cleaningUpEndpoints[command.peerId]
+                if (existing == null || existing.state != CleanupState.AMBIGUOUS_BLOCKED) {
+                    return
+                }
+                val (cleanupId, opId) = beginEndpointCleanup(
+                    peerId = command.peerId,
+                    attemptToken = null,
+                    reason = CleanupReason.ESTABLISHED_DISCONNECT,
+                    opKind = CleanupOpKind.DISCONNECT,
+                )
+                _state.update { current ->
+                    appendLog(
+                        current.copy(
+                            pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                            ambiguousPeerIds = currentAmbiguousPeerIds(),
+                            statusMessage = "Teardown requested for ambiguous endpoint; reuse remains blocked.",
+                        ),
+                        "Requested explicit teardown for AMBIGUOUS_BLOCKED endpoint ${command.peerId}; keeping ambiguous quarantine.",
+                    )
+                }
+                launchTransportCall {
+                    val result = runTransportCatching {
+                        transport.disconnectFromPeer(command.peerId, expectedAttemptToken = null)
+                    }
+                    if (!closeRequested.get()) {
+                        enqueueControlOrFailClosed(
+                            Command.EndpointCleanupRpcFinished(
+                                cleanupId = cleanupId,
+                                opId = opId,
+                                peerId = command.peerId,
+                                result = result,
+                                observedTokenAfterRpc = transport.observedAttemptToken(command.peerId),
+                            ),
+                            reason = "Control queue saturated during ambiguous endpoint disconnect.",
+                        )
                     }
                 }
             }
@@ -1546,7 +1600,7 @@ class SessionController(
                     requestingPeerId = null,
                     pendingAuthentication = null,
                     localAcceptedAuth = false,
-                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                     statusMessage = timeout.message,
                     errorMessage = timeout.message,
                 ),
@@ -1905,7 +1959,7 @@ class SessionController(
             appendLog(
                 current.copy(
                     requestingPeerId = null,
-                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds(),
                     statusMessage = statusMessage ?: current.statusMessage,
                 ),
                 logMessage,
@@ -2019,7 +2073,7 @@ class SessionController(
         )
         _state.update { state ->
             appendLog(
-                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                 logMessage,
             )
         }
@@ -2093,7 +2147,7 @@ class SessionController(
         )
         _state.update { state ->
             appendLog(
-                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                 "Late ConnectionEstablished during quarantine (token=$targetToken); scheduling tracked disconnect and invalidating prior terminal confirmation.",
             )
         }
@@ -2129,7 +2183,7 @@ class SessionController(
         )
         _state.update { state ->
             appendLog(
-                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                 logMessage,
             )
         }
@@ -2217,7 +2271,7 @@ class SessionController(
                 cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.FAILED)
                 _state.update { current ->
                     appendLog(
-                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                         "$completionLog Quarantine retained due to failed operation in cleanup lineage.",
                         isError = true,
                     )
@@ -2227,7 +2281,7 @@ class SessionController(
                 cleaningUpEndpoints.remove(peerId)
                 _state.update { current ->
                     appendLog(
-                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                         "Endpoint cleanup completed: all operations succeeded and matching terminal callback confirmed.",
                     )
                 }
@@ -2236,7 +2290,7 @@ class SessionController(
                 cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.AWAITING_RPC_COMPLETION)
                 _state.update { current ->
                     appendLog(
-                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                         "$completionLog Awaiting remaining cleanup operation(s) before releasing quarantine.",
                     )
                 }
@@ -2245,7 +2299,7 @@ class SessionController(
                 cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.AWAITING_LIFECYCLE_CALLBACK)
                 _state.update { current ->
                     appendLog(
-                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                         "$completionLog Awaiting terminal lifecycle callback.",
                     )
                 }
@@ -2254,7 +2308,7 @@ class SessionController(
                 cleaningUpEndpoints[peerId] = updated.copy(state = CleanupState.AWAITING_RPC_AND_CALLBACK)
                 _state.update { current ->
                     appendLog(
-                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                        current.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                         completionLog,
                     )
                 }
@@ -2299,6 +2353,12 @@ class SessionController(
         return true
     }
 
+    private fun currentAmbiguousPeerIds(): Set<String> =
+        cleaningUpEndpoints.entries
+            .filter { it.value.state == CleanupState.AMBIGUOUS_BLOCKED }
+            .map { it.key }
+            .toSet()
+
     private fun markCleanupAmbiguous(
         peerId: String,
         existing: EndpointCleanup,
@@ -2310,6 +2370,7 @@ class SessionController(
             appendLog(
                 current.copy(
                     pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                    ambiguousPeerIds = currentAmbiguousPeerIds(),
                     errorMessage = current.errorMessage ?: message,
                 ),
                 message,
@@ -2474,6 +2535,64 @@ class SessionController(
                     handleConnectionEstablishedDuringQuarantine(event, quarantinedCleanup)
                     return
                 }
+                if (event.disposition != EstablishmentDisposition.MATCHED) {
+                    val peerId = event.peer.peerId
+                    val staleAttempt = activeAttempt?.takeIf { it.peerId == peerId }
+                    if (staleAttempt != null) {
+                        cancelTimeoutForAttempt(staleAttempt.id)
+                        activeAttempt = null
+                    }
+                    val markAmbiguous =
+                        event.disposition == EstablishmentDisposition.UNTRACKED || event.attemptToken == null
+                    val (cleanupId, opId) = beginEndpointCleanup(
+                        peerId = peerId,
+                        attemptToken = event.attemptToken,
+                        reason = CleanupReason.ESTABLISHED_DISCONNECT,
+                        opKind = CleanupOpKind.DISCONNECT,
+                    )
+                    if (markAmbiguous) {
+                        cleaningUpEndpoints[peerId]?.let { created ->
+                            cleaningUpEndpoints[peerId] = created.copy(state = CleanupState.AMBIGUOUS_BLOCKED)
+                        }
+                    }
+                    val message = if (markAmbiguous) {
+                        "Received ${event.disposition.name} connection establishment without valid lifecycle provenance; marked AMBIGUOUS_BLOCKED and requesting teardown."
+                    } else {
+                        "Received CANCELLED_OR_AMBIGUOUS connection establishment (token=${event.attemptToken}); scheduling tracked disconnect."
+                    }
+                    _state.update { state ->
+                        appendLog(
+                            state.copy(
+                                requestingPeerId = if (state.requestingPeerId == peerId) null else state.requestingPeerId,
+                                pendingAuthentication = if (state.pendingAuthentication?.peerId == peerId) null else state.pendingAuthentication,
+                                localAcceptedAuth = if (state.pendingAuthentication?.peerId == peerId) false else state.localAcceptedAuth,
+                                pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                                ambiguousPeerIds = currentAmbiguousPeerIds(),
+                                errorMessage = if (markAmbiguous) (state.errorMessage ?: message) else state.errorMessage,
+                            ),
+                            message,
+                            isError = markAmbiguous,
+                        )
+                    }
+                    launchTransportCall {
+                        val result = runTransportCatching {
+                            transport.disconnectFromPeer(peerId, expectedAttemptToken = event.attemptToken)
+                        }
+                        if (!closeRequested.get()) {
+                            enqueueControlOrFailClosed(
+                                Command.EndpointCleanupRpcFinished(
+                                    cleanupId = cleanupId,
+                                    opId = opId,
+                                    peerId = peerId,
+                                    result = result,
+                                    observedTokenAfterRpc = transport.observedAttemptToken(peerId),
+                                ),
+                                reason = "Control queue saturated during non-matched ConnectionEstablished cleanup.",
+                            )
+                        }
+                    }
+                    return
+                }
                 val attempt = activeAttempt
                 val matchesAcceptedPending =
                     _state.value.connectedPeer == null &&
@@ -2501,7 +2620,7 @@ class SessionController(
                         )
                         _state.update { state ->
                             appendLog(
-                                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet()),
+                                state.copy(pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(), ambiguousPeerIds = currentAmbiguousPeerIds()),
                                 "Ignored stale or unconfirmed connection-established callback; disconnecting and quarantining endpoint.",
                             )
                         }
@@ -2737,6 +2856,7 @@ class SessionController(
                             lastPongSequence = if (wasConnected) null else state.lastPongSequence,
                             lastPongRoundTripMs = if (wasConnected) null else state.lastPongRoundTripMs,
                             pendingCleanupPeerIds = cleaningUpEndpoints.keys.toSet(),
+                            ambiguousPeerIds = currentAmbiguousPeerIds(),
                             statusMessage = "Endpoint blocked due to ambiguous lifecycle; use Disconnect to request teardown.",
                             errorMessage = state.errorMessage ?: message,
                         ),
@@ -2979,6 +3099,7 @@ class SessionController(
                     lastPongSequence = null,
                     lastPongRoundTripMs = null,
                     pendingCleanupPeerIds = emptySet(),
+                    ambiguousPeerIds = emptySet(),
                     droppedPayloadCount = droppedPayloadCounter.get(),
                     statusMessage = "Session controller closed.",
                     errorMessage = null,

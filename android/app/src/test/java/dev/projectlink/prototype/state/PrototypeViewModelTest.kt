@@ -12,6 +12,7 @@ import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.DiscoveredPeer
+import dev.projectlink.prototype.transport.EstablishmentDisposition
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransferStatus
@@ -1211,7 +1212,13 @@ class PrototypeViewModelTest {
                     }
                 }
                 is TransportEvent.ConnectionEstablished -> {
-                    if (event.attemptToken != null) event else event.copy(attemptToken = activeTokensByPeer[event.peer.peerId])
+                    val resolvedToken = event.attemptToken ?: activeTokensByPeer[event.peer.peerId]
+                    val resolvedDisposition = if (resolvedToken != null) {
+                        EstablishmentDisposition.MATCHED
+                    } else {
+                        event.disposition
+                    }
+                    event.copy(attemptToken = resolvedToken, disposition = resolvedDisposition)
                 }
                 is TransportEvent.ConnectionRejected -> {
                     val token = event.attemptToken ?: activeTokensByPeer.remove(event.peerId)

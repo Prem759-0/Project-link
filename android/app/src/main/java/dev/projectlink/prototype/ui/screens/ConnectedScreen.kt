@@ -24,6 +24,7 @@ fun ConnectedScreen(
     state: PrototypeUiState,
     onSendPing: () -> Unit,
     onDisconnect: () -> Unit,
+    onDisconnectAmbiguousEndpoint: (String) -> Unit = {},
 ) {
     val peer = state.connectedPeer
 
@@ -106,6 +107,13 @@ fun ConnectedScreen(
                     color = MaterialTheme.colorScheme.onErrorContainer,
                 )
             }
+        }
+
+        if (state.ambiguousPeerIds.isNotEmpty()) {
+            AmbiguousEndpointsCard(
+                ambiguousPeerIds = state.ambiguousPeerIds,
+                onDisconnectAmbiguousEndpoint = onDisconnectAmbiguousEndpoint,
+            )
         }
 
         Button(

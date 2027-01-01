@@ -3,10 +3,12 @@ package dev.projectlink.prototype.state
 import dev.projectlink.prototype.nearby.EndpointLifecycleRegistry
 import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
 import dev.projectlink.prototype.nearby.resolveInitiationEvents
+import dev.projectlink.prototype.nearby.resolveTerminalEvents
 import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.protocol.PrototypeMessage
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.DiscoveredPeer
+import dev.projectlink.prototype.transport.EstablishmentDisposition
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransferStatus
@@ -211,7 +213,7 @@ class SessionControllerTest {
             )
         )
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-ghost", "LINK-Temp-GHST"), attemptToken = 1L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-ghost", "LINK-Temp-GHST"), attemptToken = 1L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         assertTrue(controller.state.value.isClosed)
@@ -550,7 +552,7 @@ class SessionControllerTest {
         runCurrent()
 
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-A1"), attemptToken = 1L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-A1"), attemptToken = 1L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         assertNull(controller.state.value.connectedPeer)
@@ -558,7 +560,7 @@ class SessionControllerTest {
         assertTrue(transport.disconnectedPeers.isEmpty())
 
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-A2"), attemptToken = 2L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-A2"), attemptToken = 2L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         assertEquals("ep-same", controller.state.value.connectedPeer?.peerId)
@@ -590,7 +592,7 @@ class SessionControllerTest {
         controller.acceptPendingAuthentication(controller.state.value.pendingAuthentication!!.peerId, controller.state.value.pendingAuthentication!!.attemptToken)
         runCurrent()
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-NEW"), attemptToken = 20L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-same", "LINK-Temp-NEW"), attemptToken = 20L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         assertEquals("ep-same", controller.state.value.connectedPeer?.peerId)
@@ -1037,6 +1039,7 @@ class SessionControllerTest {
             TransportEvent.ConnectionEstablished(
                 ConnectedPeer("ep-stale", "LINK-Temp-STALE"),
                 attemptToken = 77L,
+                disposition = EstablishmentDisposition.MATCHED,
             )
         )
         runCurrent()
@@ -1600,7 +1603,7 @@ class SessionControllerTest {
 
             // Unexpected late ConnectionEstablished arrives for the same token 404L!
             transport.emit(
-                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-d", "LINK-Temp-D"), attemptToken = 404L)
+                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-d", "LINK-Temp-D"), attemptToken = 404L, disposition = EstablishmentDisposition.MATCHED)
             )
             runCurrent()
 
@@ -1669,7 +1672,7 @@ class SessionControllerTest {
 
             disconnectGates.add(secondDisconnectGate)
             transportE1.emit(
-                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-e1", "LINK-Temp-E1"), attemptToken = 505L)
+                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-e1", "LINK-Temp-E1"), attemptToken = 505L, disposition = EstablishmentDisposition.MATCHED)
             )
             runCurrent()
             assertNull(controllerE1.state.value.connectedPeer)
@@ -1700,7 +1703,7 @@ class SessionControllerTest {
             assertEquals(1, transportE2.disconnectCalls.size)
 
             transportE2.emit(
-                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-e2", "LINK-Temp-E2"), attemptToken = null)
+                TransportEvent.ConnectionEstablished(ConnectedPeer("ep-e2", "LINK-Temp-E2"), attemptToken = null, disposition = EstablishmentDisposition.MATCHED)
             )
             runCurrent()
             assertNull(controllerE2.state.value.connectedPeer)
@@ -1874,7 +1877,7 @@ class SessionControllerTest {
         // Even if a ConnectionEstablished arrives during quarantine, it MUST NOT enter CONNECTED
         // and MUST schedule a tracked disconnectFromPeer().
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-tok", "LINK-Temp-TOK"), attemptToken = 42L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-tok", "LINK-Temp-TOK"), attemptToken = 42L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         assertNull(controller.state.value.connectedPeer)
@@ -2048,7 +2051,7 @@ class SessionControllerTest {
 
         // Late ConnectionEstablished triggers a second (successful) disconnect in the same lineage.
         transport.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-lin", "LINK-Temp-LIN"), attemptToken = 33L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-lin", "LINK-Temp-LIN"), attemptToken = 33L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         transport.emit(TransportEvent.Disconnected("ep-lin", "disconnected", attemptToken = 33L))
@@ -2191,7 +2194,7 @@ class SessionControllerTest {
 
         // Even a late ConnectionEstablished cannot enter CONNECTED.
         transportS.emit(
-            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-lat-s", "LINK-Temp-LS"), attemptToken = 30L)
+            TransportEvent.ConnectionEstablished(ConnectedPeer("ep-lat-s", "LINK-Temp-LS"), attemptToken = 30L, disposition = EstablishmentDisposition.MATCHED)
         )
         runCurrent()
         assertNull(controllerS.state.value.connectedPeer)
@@ -2274,7 +2277,7 @@ class SessionControllerTest {
         controller.acceptPendingAuthentication("ep-real-1", token1)
         runCurrent()
         assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(token1), registry.onConnected("ep-real-1"))
-        backingTransport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-real-1", "LINK-Temp-1"), token1))
+        backingTransport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-real-1", "LINK-Temp-1"), token1, disposition = EstablishmentDisposition.MATCHED))
         runCurrent()
         assertEquals("ep-real-1", controller.state.value.connectedPeer?.peerId)
 
@@ -2322,6 +2325,219 @@ class SessionControllerTest {
         runCurrent()
     }
 
+    // Task 3.3I.13 Finding A (Tests 1, 2, 4 & 5): Ambiguous endpoint IDs appear on HOME and
+    // DISCOVERY screens; disconnecting one ambiguous endpoint targets only that peer, keeps
+    // AMBIGUOUS_BLOCKED after RPC success, and never clears the other ambiguous endpoint.
+    @Test
+    fun ambiguousEndpoints_exposedOnHomeAndDiscovery_andIndependentTeardownRetainsQuarantine() =
+        runTest(dispatcher) {
+            val transport = TrackingFakeTransport()
+            val controller = createController(transport)
+            val vm = PrototypeViewModel(sessionController = controller)
+            runCurrent()
+
+            transport.emit(
+                TransportEvent.LifecycleAmbiguous("ep-amb-a", 10L, "conflict A")
+            )
+            transport.emit(
+                TransportEvent.LifecycleAmbiguous("ep-amb-b", null, "conflict B")
+            )
+            runCurrent()
+
+            assertEquals(PrototypeScreen.HOME, vm.uiState.value.screen)
+            assertEquals(setOf("ep-amb-a", "ep-amb-b"), vm.uiState.value.ambiguousPeerIds)
+
+            // Switch to DISCOVERY screen: ambiguousPeerIds remain visible for teardown.
+            vm.startDiscovery()
+            runCurrent()
+            assertEquals(PrototypeScreen.DISCOVERY, vm.uiState.value.screen)
+            assertEquals(setOf("ep-amb-a", "ep-amb-b"), vm.uiState.value.ambiguousPeerIds)
+
+            // Teardown ONLY ep-amb-a -> invokes disconnectFromPeer(ep-amb-a, null), keeps BOTH blocked.
+            vm.disconnectAmbiguousEndpoint("ep-amb-a")
+            runCurrent()
+            assertEquals(listOf("ep-amb-a" to null), transport.disconnectCalls)
+            assertEquals(setOf("ep-amb-a", "ep-amb-b"), vm.uiState.value.ambiguousPeerIds)
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb-a"))
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-amb-b"))
+
+            // Reuse remains blocked.
+            controller.connectToPeer(DiscoveredPeer("ep-amb-a", "LINK-Temp-A"))
+            runCurrent()
+            assertEquals(0, transport.requestConnectionCalls)
+
+            controller.close()
+            runCurrent()
+            assertTrue(vm.uiState.value.ambiguousPeerIds.isEmpty())
+        }
+
+    // Task 3.3I.13 Finding A (Test 3): Ambiguous endpoint teardown while another peer is connected
+    // disconnects ONLY the ambiguous endpoint and leaves the healthy connected session intact.
+    @Test
+    fun ambiguousEndpointTeardown_whileAnotherPeerConnected_leavesConnectedSessionIntact() =
+        runTest(dispatcher) {
+            val transport = TrackingFakeTransport()
+            val controller = createController(transport)
+            val vm = PrototypeViewModel(sessionController = controller)
+            runCurrent()
+
+            connectPeer(transport, controller, peerId = "ep-live", displayName = "LINK-Temp-LIVE", token = "1234", attemptToken = 1L)
+            transport.emit(TransportEvent.LifecycleAmbiguous("ep-rogue", 99L, "stale conflict"))
+            runCurrent()
+
+            assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
+            assertEquals("ep-live", vm.uiState.value.connectedPeer?.peerId)
+            assertEquals(setOf("ep-rogue"), vm.uiState.value.ambiguousPeerIds)
+
+            // Explicit teardown targets ep-rogue ONLY — ep-live stays connected!
+            vm.disconnectAmbiguousEndpoint("ep-rogue")
+            runCurrent()
+            assertEquals(listOf("ep-rogue" to null), transport.disconnectCalls)
+            assertEquals("ep-live", vm.uiState.value.connectedPeer?.peerId)
+            assertEquals(setOf("ep-rogue"), vm.uiState.value.ambiguousPeerIds)
+
+            // Healthy session can still send PING cleanly.
+            vm.sendPing()
+            runCurrent()
+            assertEquals(1L, vm.uiState.value.lastPingSequence)
+
+            controller.close()
+            runCurrent()
+        }
+
+    // Task 3.3I.13 Finding B (Tests 6, 7 & 8): CANCELLED_OR_AMBIGUOUS and UNTRACKED establishment
+    // events NEVER enter CONNECTED even when local acceptance occurred, and distinguish known
+    // cancellation token from genuinely unknown/untracked lifecycle.
+    @Test
+    fun nonMatchedEstablishmentDispositions_neverEnterConnected_andScheduleTeardown() =
+        runTest(dispatcher) {
+            val transport = TrackingFakeTransport()
+            val controller = createController(transport)
+            val vm = PrototypeViewModel(sessionController = controller)
+            runCurrent()
+
+            // 1. CANCELLED_OR_AMBIGUOUS with known non-zero token -> tracked disconnect, NOT permanently ambiguous.
+            transport.emit(
+                TransportEvent.ConnectionInitiated(
+                    PendingAuthentication("ep-coa", "LINK-Temp-COA", "1111", isIncoming = true, attemptToken = 10L)
+                )
+            )
+            runCurrent()
+            controller.acceptPendingAuthentication("ep-coa", 10L)
+            runCurrent()
+            transport.emit(
+                TransportEvent.ConnectionEstablished(
+                    peer = ConnectedPeer("ep-coa", "LINK-Temp-COA"),
+                    attemptToken = 10L,
+                    disposition = EstablishmentDisposition.CANCELLED_OR_AMBIGUOUS,
+                )
+            )
+            runCurrent()
+            assertNull(vm.uiState.value.connectedPeer)
+            assertTrue(vm.uiState.value.screen != PrototypeScreen.CONNECTED)
+            assertEquals(listOf("ep-coa" to 10L), transport.disconnectCalls)
+            assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-coa"))
+            assertFalse(vm.uiState.value.ambiguousPeerIds.contains("ep-coa"))
+
+            // Matching Disconnected clears known cancellation cleanly.
+            transport.emit(TransportEvent.Disconnected("ep-coa", "disconnected", attemptToken = 10L))
+            runCurrent()
+            assertFalse(controller.state.value.pendingCleanupPeerIds.contains("ep-coa"))
+
+            // 2. UNTRACKED -> never enters CONNECTED, marked AMBIGUOUS_BLOCKED, teardown scheduled.
+            transport.emit(
+                TransportEvent.ConnectionEstablished(
+                    peer = ConnectedPeer("ep-ut", "LINK-Temp-UT"),
+                    attemptToken = null,
+                    disposition = EstablishmentDisposition.UNTRACKED,
+                )
+            )
+            runCurrent()
+            assertNull(vm.uiState.value.connectedPeer)
+            assertTrue(vm.uiState.value.ambiguousPeerIds.contains("ep-ut"))
+            assertEquals(listOf("ep-coa" to 10L, "ep-ut" to null), transport.disconnectCalls)
+
+            // Even Disconnected does NOT clear AMBIGUOUS_BLOCKED.
+            transport.emit(TransportEvent.Disconnected("ep-ut", "disconnected", attemptToken = null))
+            runCurrent()
+            assertTrue(vm.uiState.value.ambiguousPeerIds.contains("ep-ut"))
+
+            controller.close()
+            runCurrent()
+        }
+
+    // Task 3.3I.13 Finding C (Tests 9 & 10): REQUESTING + untagged terminal + delayed initiation
+    // immediately fails closed into AMBIGUOUS_BLOCKED and never exposes an authentication prompt.
+    @Test
+    fun taintedRequestingLifecycle_immediatelyMarksAmbiguousAndNeverShowsAuthPrompt() =
+        runTest(dispatcher) {
+            val registry = EndpointLifecycleRegistry()
+            val transport = object : LocalTransport {
+                override val transportLabel: String = "Registry-Backed Request Transport"
+                private val _events = MutableSharedFlow<TransportEvent>(extraBufferCapacity = 32)
+                override val events: Flow<TransportEvent> = _events
+                override val isEventCollectorReady: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
+                suspend fun emitAll(list: List<TransportEvent>) { list.forEach { _events.emit(it) } }
+                override fun observedAttemptToken(peerId: String): Long? = registry.observedToken(peerId)
+                override fun checkAvailability(): TransportAvailability = TransportAvailability.Available
+                override suspend fun startAdvertising(localDisplayName: String, serviceId: String) = Result.success(Unit)
+                override suspend fun stopAdvertising() = Unit
+                override suspend fun startDiscovery(serviceId: String) = Result.success(Unit)
+                override suspend fun stopDiscovery() = Unit
+                override suspend fun requestConnection(localDisplayName: String, peerId: String): Result<Unit> {
+                    val res = registry.tryReserveRequest(peerId)
+                    return if (res is EndpointLifecycleRegistry.RequestReservation.Reserved) {
+                        Result.success(Unit)
+                    } else {
+                        Result.failure(IllegalStateException("blocked"))
+                    }
+                }
+                override suspend fun acceptConnection(peerId: String, expectedAttemptToken: Long?) = Result.success(Unit)
+                override suspend fun rejectConnection(peerId: String, expectedAttemptToken: Long?) = Result.success(Unit)
+                override suspend fun sendBytes(peerId: String, bytes: ByteArray) = Result.success(1L)
+                override suspend fun disconnectFromPeer(peerId: String, expectedAttemptToken: Long?) = Unit
+                override fun release() { registry.clear() }
+            }
+            val controller = SessionController(
+                transport = transport,
+                serviceId = "dev.projectlink.test",
+                localDisplayName = "LINK-Temp-TAINT",
+                dispatcher = dispatcher,
+            )
+            val vm = PrototypeViewModel(sessionController = controller)
+            runCurrent()
+
+            controller.startDiscovery()
+            runCurrent()
+            controller.connectToPeer(DiscoveredPeer("ep-taint", "LINK-Temp-TN"))
+            runCurrent()
+            assertEquals("ep-taint", vm.uiState.value.requestingPeerId)
+
+            // Untagged terminal arrives while REQUESTING -> emits LifecycleAmbiguous immediately.
+            val termEvents = resolveTerminalEvents(registry, "ep-taint") { token ->
+                TransportEvent.ConnectionFailed("ep-taint", "untagged fail", attemptToken = token)
+            }
+            transport.emitAll(termEvents)
+            runCurrent()
+            assertTrue(vm.uiState.value.ambiguousPeerIds.contains("ep-taint"))
+            assertNull(vm.uiState.value.pendingAuthentication)
+            assertNull(vm.uiState.value.requestingPeerId)
+
+            // Delayed initiation arrives -> emits ONLY LifecycleAmbiguous, NO auth prompt!
+            val initEvents = resolveInitiationEvents(registry, "ep-taint", "LINK-Temp-TN", "8888", isIncoming = false)
+            assertEquals(1, initEvents.size)
+            assertTrue(initEvents[0] is TransportEvent.LifecycleAmbiguous)
+            transport.emitAll(initEvents)
+            runCurrent()
+            assertNull(vm.uiState.value.pendingAuthentication)
+            assertTrue(vm.uiState.value.screen != PrototypeScreen.AUTHENTICATION)
+            assertTrue(vm.uiState.value.ambiguousPeerIds.contains("ep-taint"))
+            assertTrue(registry.isAmbiguous("ep-taint"))
+
+            controller.close()
+            runCurrent()
+        }
+
     private suspend fun kotlinx.coroutines.test.TestScope.connectPeer(
         transport: TrackingFakeTransport,
         controller: SessionController,
@@ -2342,6 +2558,7 @@ class SessionControllerTest {
             TransportEvent.ConnectionEstablished(
                 ConnectedPeer(peerId, displayName),
                 attemptToken = attemptToken,
+                disposition = EstablishmentDisposition.MATCHED,
             )
         )
         runCurrent()

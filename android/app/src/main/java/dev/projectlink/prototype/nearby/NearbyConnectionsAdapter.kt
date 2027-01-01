@@ -21,6 +21,7 @@ import com.google.android.gms.tasks.Task
 import dev.projectlink.prototype.protocol.PingPongProtocol
 import dev.projectlink.prototype.transport.ConnectedPeer
 import dev.projectlink.prototype.transport.DiscoveredPeer
+import dev.projectlink.prototype.transport.EstablishmentDisposition
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransferStatus
@@ -220,6 +221,11 @@ internal class EndpointLifecycleRegistry {
         data object Untracked : ConnectedDecision
     }
 
+    data class TerminalDecision(
+        val token: Long?,
+        val taintedRequesting: Boolean = false,
+    )
+
     private val lock = Any()
     private val records = HashMap<String, LifecycleRecord>()
     private var nextToken: Long = 1L
@@ -404,24 +410,29 @@ internal class EndpointLifecycleRegistry {
         }
     }
 
-    fun onTerminal(endpointId: String): Long? = synchronized(lock) {
-        val existing = records[endpointId] ?: return null
+    fun onTerminalWithDisposition(endpointId: String): TerminalDecision = synchronized(lock) {
+        val existing = records[endpointId] ?: return TerminalDecision(token = null)
         if (existing.phase == EndpointLifecyclePhase.AMBIGUOUS_BLOCKED) {
-            return existing.token.takeIf { it > 0L }
+            return TerminalDecision(token = existing.token.takeIf { it > 0L })
         }
         if (existing.phase == EndpointLifecyclePhase.REQUESTING && !existing.cancellationInFlight) {
             // An untagged terminal callback carrying no attempt identity must NOT retire an
-            // uninitiated REQUESTING reservation or allow a duplicate outgoing request.
-            return null
+            // uninitiated REQUESTING reservation or allow it to graduate normally later.
+            // Retain the reservation and taint terminalObserved = true; a subsequent onInitiated()
+            // will transition to AMBIGUOUS_BLOCKED without exposing an auth prompt.
+            records[endpointId] = existing.copy(terminalObserved = true)
+            return TerminalDecision(token = null, taintedRequesting = true)
         }
         if (existing.cancellationInFlight || existing.acceptInFlight) {
             // Preserve lifecycle identity until pending cancellation or accept RPCs finish too.
             records[endpointId] = existing.copy(terminalObserved = true)
-            return existing.token.takeIf { it > 0L }
+            return TerminalDecision(token = existing.token.takeIf { it > 0L })
         }
         records.remove(endpointId)
-        return existing.token.takeIf { it > 0L }
+        return TerminalDecision(token = existing.token.takeIf { it > 0L })
     }
+
+    fun onTerminal(endpointId: String): Long? = onTerminalWithDisposition(endpointId).token
 
     /**
      * Atomically validates acceptance eligibility and registers an accept-in-progress operation ID
@@ -682,35 +693,95 @@ internal fun resolveInitiationEvents(
     isIncoming: Boolean,
 ): List<TransportEvent> {
     val decision = registry.onInitiated(endpointId)
-    val events = mutableListOf<TransportEvent>()
-    val token = when (decision) {
-        is EndpointLifecycleRegistry.InitiationDecision.Accepted -> decision.token
-        is EndpointLifecycleRegistry.InitiationDecision.Duplicate -> decision.token
-        is EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation -> decision.token
-        is EndpointLifecycleRegistry.InitiationDecision.Ambiguous -> {
-            val nullableToken = decision.token.takeIf { it > 0L }
-            events.add(
-                TransportEvent.LifecycleAmbiguous(
+    return when (decision) {
+        is EndpointLifecycleRegistry.InitiationDecision.Accepted -> listOf(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication(
                     peerId = endpointId,
-                    attemptToken = nullableToken,
-                    reason = decision.reason,
+                    unverifiedDisplayName = displayName,
+                    authToken = authToken,
+                    isIncoming = isIncoming,
+                    attemptToken = decision.token,
                 )
             )
-            nullableToken
-        }
-    }
-    events.add(
-        TransportEvent.ConnectionInitiated(
-            PendingAuthentication(
-                peerId = endpointId,
-                unverifiedDisplayName = displayName,
-                authToken = authToken,
-                isIncoming = isIncoming,
-                attemptToken = token,
+        )
+        is EndpointLifecycleRegistry.InitiationDecision.Duplicate -> listOf(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication(
+                    peerId = endpointId,
+                    unverifiedDisplayName = displayName,
+                    authToken = authToken,
+                    isIncoming = isIncoming,
+                    attemptToken = decision.token,
+                )
             )
         )
-    )
-    return events
+        is EndpointLifecycleRegistry.InitiationDecision.ObservedDuringCancellation -> listOf(
+            TransportEvent.ConnectionInitiated(
+                PendingAuthentication(
+                    peerId = endpointId,
+                    unverifiedDisplayName = displayName,
+                    authToken = authToken,
+                    isIncoming = isIncoming,
+                    attemptToken = decision.token,
+                )
+            )
+        )
+        is EndpointLifecycleRegistry.InitiationDecision.Ambiguous -> listOf(
+            // Do NOT emit a normal ConnectionInitiated prompt for ambiguous/tainted lifecycles.
+            TransportEvent.LifecycleAmbiguous(
+                peerId = endpointId,
+                attemptToken = decision.token.takeIf { it > 0L },
+                reason = decision.reason,
+            )
+        )
+    }
+}
+
+internal fun resolveConnectionEstablishedEvent(
+    registry: EndpointLifecycleRegistry,
+    endpointId: String,
+    peerName: String,
+): TransportEvent.ConnectionEstablished {
+    return when (val decision = registry.onConnected(endpointId)) {
+        is EndpointLifecycleRegistry.ConnectedDecision.Matched -> TransportEvent.ConnectionEstablished(
+            peer = ConnectedPeer(peerId = endpointId, unverifiedDisplayName = peerName),
+            attemptToken = decision.token,
+            disposition = EstablishmentDisposition.MATCHED,
+        )
+        is EndpointLifecycleRegistry.ConnectedDecision.CancelledOrAmbiguous -> TransportEvent.ConnectionEstablished(
+            peer = ConnectedPeer(peerId = endpointId, unverifiedDisplayName = peerName),
+            attemptToken = decision.token.takeIf { it > 0L },
+            disposition = EstablishmentDisposition.CANCELLED_OR_AMBIGUOUS,
+        )
+        EndpointLifecycleRegistry.ConnectedDecision.Untracked -> TransportEvent.ConnectionEstablished(
+            peer = ConnectedPeer(peerId = endpointId, unverifiedDisplayName = peerName),
+            attemptToken = null,
+            disposition = EstablishmentDisposition.UNTRACKED,
+        )
+    }
+}
+
+internal fun resolveTerminalEvents(
+    registry: EndpointLifecycleRegistry,
+    endpointId: String,
+    buildTerminalEvent: (attemptToken: Long?) -> TransportEvent,
+): List<TransportEvent> {
+    val decision = registry.onTerminalWithDisposition(endpointId)
+    return if (decision.taintedRequesting) {
+        // Emit structured ambiguity immediately when an untagged terminal callback arrives while
+        // REQUESTING so controller fails closed right away rather than waiting for delayed initiation.
+        listOf(
+            TransportEvent.LifecycleAmbiguous(
+                peerId = endpointId,
+                attemptToken = null,
+                reason = "Untagged terminal callback arrived while outgoing request (REQUESTING) had no initiated attempt token.",
+            ),
+            buildTerminalEvent(null),
+        )
+    } else {
+        listOf(buildTerminalEvent(decision.token))
+    }
 }
 
 internal suspend fun executeRejectWithRegistry(
@@ -948,46 +1019,39 @@ class NearbyConnectionsAdapter(
             val code = result.status.statusCode
             when (code) {
                 ConnectionsStatusCodes.STATUS_OK -> {
-                    val token = when (val decision = lifecycleRegistry.onConnected(endpointId)) {
-                        is EndpointLifecycleRegistry.ConnectedDecision.Matched -> decision.token
-                        is EndpointLifecycleRegistry.ConnectedDecision.CancelledOrAmbiguous -> decision.token
-                        EndpointLifecycleRegistry.ConnectedDecision.Untracked -> null
-                    }
-                    controlEmitter.emit(
-                        TransportEvent.ConnectionEstablished(
-                            peer = ConnectedPeer(
-                                peerId = endpointId,
-                                unverifiedDisplayName = peerName,
-                            ),
-                            attemptToken = token,
-                        ),
-                        label = "ConnectionEstablished",
+                    val event = resolveConnectionEstablishedEvent(
+                        registry = lifecycleRegistry,
+                        endpointId = endpointId,
+                        peerName = peerName,
                     )
+                    controlEmitter.emit(event, label = "ConnectionEstablished")
                 }
                 ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED -> {
                     knownEndpointNames.remove(endpointId)
-                    val token = lifecycleRegistry.onTerminal(endpointId)
-                    controlEmitter.emit(
+                    resolveTerminalEvents(lifecycleRegistry, endpointId) { token ->
                         TransportEvent.ConnectionRejected(
                             peerId = endpointId,
                             detail = "Connection was rejected by a device.",
                             attemptToken = token,
-                        ),
-                        label = "ConnectionRejected",
-                    )
+                        )
+                    }.forEach { event ->
+                        val label = if (event is TransportEvent.LifecycleAmbiguous) "LifecycleAmbiguous" else "ConnectionRejected"
+                        controlEmitter.emit(event, label = label)
+                    }
                 }
                 else -> {
                     knownEndpointNames.remove(endpointId)
-                    val token = lifecycleRegistry.onTerminal(endpointId)
-                    val label = ConnectionsStatusCodes.getStatusCodeString(code)
-                    controlEmitter.emit(
+                    val codeLabel = ConnectionsStatusCodes.getStatusCodeString(code)
+                    resolveTerminalEvents(lifecycleRegistry, endpointId) { token ->
                         TransportEvent.ConnectionFailed(
                             peerId = endpointId,
-                            detail = "Connection failed ($label / code $code).",
+                            detail = "Connection failed ($codeLabel / code $code).",
                             attemptToken = token,
-                        ),
-                        label = "ConnectionFailed",
-                    )
+                        )
+                    }.forEach { event ->
+                        val label = if (event is TransportEvent.LifecycleAmbiguous) "LifecycleAmbiguous" else "ConnectionFailed"
+                        controlEmitter.emit(event, label = label)
+                    }
                 }
             }
         }
@@ -995,15 +1059,16 @@ class NearbyConnectionsAdapter(
         override fun onDisconnected(endpointId: String) {
             if (released.get()) return
             knownEndpointNames.remove(endpointId)
-            val token = lifecycleRegistry.onTerminal(endpointId)
-            controlEmitter.emit(
+            resolveTerminalEvents(lifecycleRegistry, endpointId) { token ->
                 TransportEvent.Disconnected(
                     peerId = endpointId,
                     reason = "Peer disconnected or left range.",
                     attemptToken = token,
-                ),
-                label = "Disconnected",
-            )
+                )
+            }.forEach { event ->
+                val label = if (event is TransportEvent.LifecycleAmbiguous) "LifecycleAmbiguous" else "Disconnected"
+                controlEmitter.emit(event, label = label)
+            }
         }
     }
 

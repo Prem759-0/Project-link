@@ -7,7 +7,9 @@ import dev.projectlink.prototype.nearby.executeAcceptWithRegistry
 import dev.projectlink.prototype.nearby.executeDisconnectWithRegistry
 import dev.projectlink.prototype.nearby.executeRejectWithRegistry
 import dev.projectlink.prototype.nearby.executeRequestConnectionWithRegistry
+import dev.projectlink.prototype.nearby.resolveConnectionEstablishedEvent
 import dev.projectlink.prototype.nearby.resolveInitiationEvents
+import dev.projectlink.prototype.nearby.resolveTerminalEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -977,40 +979,80 @@ class TransportCancellationTest {
         assertTrue(registry.checkAcceptAllowed("ep-ac-op", init2.token).isFailure)
     }
 
-    // Task 3.3I.12 Finding C: Real adapter initiation decision helper emits structured
-    // LifecycleAmbiguous with existing non-zero token OR null for unknown/token-zero cases.
+    // Task 3.3I.13 Finding C: Real adapter initiation decision helper emits ONLY structured
+    // LifecycleAmbiguous (no acceptable ConnectionInitiated prompt) for ambiguous/tainted lifecycles,
+    // including REQUESTING + untagged terminal + delayed initiation.
     @Test
     fun resolveInitiationEvents_emitsStructuredLifecycleAmbiguousWithExistingAndNullTokens() {
         val registry = EndpointLifecycleRegistry()
 
-        // 1. CONNECTED + conflicting initiation -> LifecycleAmbiguous carrying existing token.
+        // 1. CONNECTED + conflicting initiation -> ONLY LifecycleAmbiguous carrying existing token.
         val init = registry.onInitiated("ep-amb-1") as EndpointLifecycleRegistry.InitiationDecision.Accepted
         assertEquals(EndpointLifecycleRegistry.ConnectedDecision.Matched(init.token), registry.onConnected("ep-amb-1"))
         val events1 = resolveInitiationEvents(registry, "ep-amb-1", "LINK-Temp-1", "1111", isIncoming = true)
-        assertEquals(2, events1.size)
+        assertEquals(1, events1.size)
         val amb1 = events1[0] as TransportEvent.LifecycleAmbiguous
         assertEquals("ep-amb-1", amb1.peerId)
         assertEquals(init.token, amb1.attemptToken)
         assertTrue(registry.isAmbiguous("ep-amb-1"))
 
-        // 2. CANCELLING with token == 0L and terminalObserved == true -> LifecycleAmbiguous with null token.
+        // 2. CANCELLING with token == 0L and terminalObserved == true -> ONLY LifecycleAmbiguous(null).
         val preCancel = registry.beginCancellation("ep-amb-0") as EndpointLifecycleRegistry.CancellationStart.Armed
         assertNull(preCancel.token)
         assertNull(registry.onTerminal("ep-amb-0"))
         val events0 = resolveInitiationEvents(registry, "ep-amb-0", "LINK-Temp-0", "0000", isIncoming = false)
-        assertEquals(2, events0.size)
+        assertEquals(1, events0.size)
         val amb0 = events0[0] as TransportEvent.LifecycleAmbiguous
         assertEquals("ep-amb-0", amb0.peerId)
         assertNull(amb0.attemptToken)
         assertTrue(registry.isAmbiguous("ep-amb-0"))
 
-        // 3. REQUESTING + untagged terminal + delayed initiation -> graduates cleanly to Accepted.
+        // 3. REQUESTING + untagged terminal -> immediately tainted & emits LifecycleAmbiguous;
+        //    delayed initiation MUST transition to AMBIGUOUS_BLOCKED with NO auth prompt!
         assertTrue(registry.tryReserveRequest("ep-req-init") is EndpointLifecycleRegistry.RequestReservation.Reserved)
-        assertNull(registry.onTerminal("ep-req-init"))
+        val termEvents = resolveTerminalEvents(registry, "ep-req-init") { token ->
+            TransportEvent.Disconnected("ep-req-init", "untagged", attemptToken = token)
+        }
+        assertEquals(2, termEvents.size)
+        assertTrue(termEvents[0] is TransportEvent.LifecycleAmbiguous)
+        assertNull((termEvents[0] as TransportEvent.LifecycleAmbiguous).attemptToken)
+        assertTrue(registry.hasRecord("ep-req-init"))
+        assertTrue(registry.checkRequestAllowed("ep-req-init").isFailure)
+
         val reqEvents = resolveInitiationEvents(registry, "ep-req-init", "LINK-Temp-R", "2222", isIncoming = false)
         assertEquals(1, reqEvents.size)
-        val accepted = reqEvents[0] as TransportEvent.ConnectionInitiated
-        assertNotNull(accepted.authentication.attemptToken)
-        assertFalse(registry.isAmbiguous("ep-req-init"))
+        val reqAmb = reqEvents[0] as TransportEvent.LifecycleAmbiguous
+        assertEquals("ep-req-init", reqAmb.peerId)
+        assertNull(reqAmb.attemptToken)
+        assertTrue(registry.isAmbiguous("ep-req-init"))
+    }
+
+    // Task 3.3I.13 Finding B (Tests 6, 7 & 8): Adapter maps ConnectedDecision distinctly to
+    // MATCHED, CANCELLED_OR_AMBIGUOUS, or UNTRACKED without discarding cancellation/ambiguity meaning.
+    @Test
+    fun resolveConnectionEstablishedEvent_preservesMatchedCancelledAndUntrackedDispositions() {
+        val registry = EndpointLifecycleRegistry()
+
+        // UNTRACKED (no lifecycle record).
+        val untracked = resolveConnectionEstablishedEvent(registry, "ep-un", "LINK-Temp-UN")
+        assertEquals(EstablishmentDisposition.UNTRACKED, untracked.disposition)
+        assertNull(untracked.attemptToken)
+
+        // MATCHED (active uncancelled INITIATED).
+        val init = registry.onInitiated("ep-ok") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        val matched = resolveConnectionEstablishedEvent(registry, "ep-ok", "LINK-Temp-OK")
+        assertEquals(EstablishmentDisposition.MATCHED, matched.disposition)
+        assertEquals(init.token, matched.attemptToken)
+
+        // CANCELLED_OR_AMBIGUOUS (cancelling endpoint receives late STATUS_OK after terminal).
+        val initC = registry.onInitiated("ep-can") as EndpointLifecycleRegistry.InitiationDecision.Accepted
+        registry.beginCancellation("ep-can", expectedToken = initC.token)
+        assertEquals(initC.token, registry.onTerminal("ep-can"))
+        val cancelled = resolveConnectionEstablishedEvent(registry, "ep-can", "LINK-Temp-CAN")
+        assertEquals(EstablishmentDisposition.CANCELLED_OR_AMBIGUOUS, cancelled.disposition)
+        assertEquals(initC.token, cancelled.attemptToken)
+
+        // Other endpoint ep-ok remains completely independent and unaffected.
+        assertEquals(init.token, registry.observedToken("ep-ok"))
     }
 }

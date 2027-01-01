@@ -70,6 +70,19 @@ enum class TransferStatus {
     CANCELED,
 }
 
+/**
+ * Adapter-level disposition of an incoming `STATUS_OK` (`onConnectionResult`) callback.
+ *
+ * Defaults to [UNTRACKED] (fail-closed) so callers must explicitly mark a callback as [MATCHED]
+ * only when the adapter's lifecycle registry confirmed an active, uncancelled, unambiguous
+ * `INITIATED` attempt.
+ */
+enum class EstablishmentDisposition {
+    MATCHED,
+    CANCELLED_OR_AMBIGUOUS,
+    UNTRACKED,
+}
+
 sealed interface TransportAvailability {
     data object Available : TransportAvailability
 
@@ -86,6 +99,7 @@ sealed interface TransportEvent {
     data class ConnectionEstablished(
         val peer: ConnectedPeer,
         val attemptToken: Long? = null,
+        val disposition: EstablishmentDisposition = EstablishmentDisposition.UNTRACKED,
     ) : TransportEvent
     data class ConnectionRejected(
         val peerId: String,

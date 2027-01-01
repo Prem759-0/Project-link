@@ -45,4 +45,5 @@ data class PrototypeUiState(
     val statusMessage: String = "Ready. No internet or backend is used.",
     val errorMessage: String? = null,
     val sessionLog: List<PrototypeLogEntry> = emptyList(),
+    val ambiguousPeerIds: Set<String> = emptySet(),
 )

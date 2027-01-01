@@ -114,6 +114,10 @@ class PrototypeViewModel(
         sessionController.disconnect()
     }
 
+    fun disconnectAmbiguousEndpoint(peerId: String) {
+        sessionController.disconnectAmbiguousEndpoint(peerId)
+    }
+
     fun clearError() {
         sessionController.clearError()
         syncUiState()
@@ -170,6 +174,7 @@ class PrototypeViewModel(
             statusMessage = session.statusMessage,
             errorMessage = session.errorMessage,
             sessionLog = session.sessionLog,
+            ambiguousPeerIds = session.ambiguousPeerIds,
         )
     }
 }

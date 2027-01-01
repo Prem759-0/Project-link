@@ -6,6 +6,7 @@ import dev.projectlink.prototype.state.PrototypeScreen
 import dev.projectlink.prototype.state.PrototypeViewModel
 import dev.projectlink.prototype.state.SessionController
 import dev.projectlink.prototype.transport.ConnectedPeer
+import dev.projectlink.prototype.transport.EstablishmentDisposition
 import dev.projectlink.prototype.transport.LocalTransport
 import dev.projectlink.prototype.transport.PendingAuthentication
 import dev.projectlink.prototype.transport.TransportAvailability
@@ -339,7 +340,13 @@ class LocalIdentityBootstrapTest {
             assertEquals(PrototypeScreen.AUTHENTICATION, vm.uiState.value.screen)
             vm.acceptPendingAuthentication("ep-1", 1L)
             runCurrent()
-            transport.emit(TransportEvent.ConnectionEstablished(ConnectedPeer("ep-1", "LINK-Temp-PEER"), attemptToken = 1L))
+            transport.emit(
+                TransportEvent.ConnectionEstablished(
+                    ConnectedPeer("ep-1", "LINK-Temp-PEER"),
+                    attemptToken = 1L,
+                    disposition = EstablishmentDisposition.MATCHED,
+                )
+            )
             runCurrent()
             assertEquals(PrototypeScreen.CONNECTED, vm.uiState.value.screen)
 

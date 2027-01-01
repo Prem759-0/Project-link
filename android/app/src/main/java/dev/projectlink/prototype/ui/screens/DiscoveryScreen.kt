@@ -28,6 +28,7 @@ fun DiscoveryScreen(
     state: PrototypeUiState,
     onConnectToPeer: (DiscoveredPeer) -> Unit,
     onStopDiscovery: () -> Unit,
+    onDisconnectAmbiguousEndpoint: (String) -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -69,6 +70,13 @@ fun DiscoveryScreen(
                     color = MaterialTheme.colorScheme.onErrorContainer,
                 )
             }
+        }
+
+        if (state.ambiguousPeerIds.isNotEmpty()) {
+            AmbiguousEndpointsCard(
+                ambiguousPeerIds = state.ambiguousPeerIds,
+                onDisconnectAmbiguousEndpoint = onDisconnectAmbiguousEndpoint,
+            )
         }
 
         if (state.discoveredPeers.isEmpty()) {
