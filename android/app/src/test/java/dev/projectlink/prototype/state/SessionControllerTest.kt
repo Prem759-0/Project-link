@@ -1862,12 +1862,14 @@ class SessionControllerTest {
         runCurrent()
         assertEquals(listOf("ep-tok" to 42L), transport.acceptCalls)
 
-        // Start disconnect cleanup while ep-tok is still active -> quarantined.
+        // Start disconnect cleanup while ep-tok is in pending authentication -> calls rejectConnection and quarantines.
         controller.disconnect()
         runCurrent()
+        assertEquals(listOf("ep-tok" to 42L), transport.rejectCalls)
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-tok"))
 
-        // Even if a ConnectionEstablished arrives during quarantine, it MUST NOT enter CONNECTED.
+        // Even if a ConnectionEstablished arrives during quarantine, it MUST NOT enter CONNECTED
+        // and MUST schedule a tracked disconnectFromPeer().
         transport.emit(
             TransportEvent.ConnectionEstablished(ConnectedPeer("ep-tok", "LINK-Temp-TOK"), attemptToken = 42L)
         )
@@ -1876,7 +1878,7 @@ class SessionControllerTest {
         assertNull(vm.uiState.value.connectedPeer)
         assertNull(vm.uiState.value.pendingAuthentication)
         assertTrue(vm.uiState.value.screen != PrototypeScreen.CONNECTED)
-        assertEquals(listOf("ep-tok" to 42L, "ep-tok" to 42L), transport.disconnectCalls)
+        assertEquals(listOf("ep-tok" to 42L), transport.disconnectCalls)
         assertTrue(controller.state.value.pendingCleanupPeerIds.contains("ep-tok"))
         controller.close()
         runCurrent()
