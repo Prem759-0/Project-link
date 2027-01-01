@@ -1,0 +1,388 @@
+name: Android Prototype CI
+
+on:
+  push:
+    branches:
+      - feat/android-nearby-prototype
+    paths:
+      - "android/**"
+      - ".github/workflows/android-prototype-ci.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - ".github/workflows/android-prototype-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-build-and-test:
+    name: Build, Unit Test & Lint (Android Prototype)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Verify Java version
+        run: java -version
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses and install required packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          echo "=== Installed Android SDK Packages ==="
+          sdkmanager --list_installed
+
+      - name: Set up Gradle (basic open-source caching)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Verify committed Gradle 8.10.2 wrapper
+        working-directory: android
+        run: |
+          set -euo pipefail
+          for f in gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
+            test -f "$f" || { echo "Missing wrapper file: $f"; exit 1; }
+          done
+          test -x gradlew || { echo "android/gradlew is not executable (expected Git mode 100755)"; exit 1; }
+          grep -q "gradle-8\.10\.2-bin\.zip" gradle/wrapper/gradle-wrapper.properties || {
+            echo "gradle-wrapper.properties does not pin gradle-8.10.2-bin.zip"
+            cat gradle/wrapper/gradle-wrapper.properties
+            exit 1
+          }
+          echo "=== Verified Committed Gradle Wrapper Files ==="
+          ls -la gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties
+          cat gradle/wrapper/gradle-wrapper.properties
+          ./gradlew --version
+
+      - name: Build, run unit tests, and run lint via wrapper
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace clean testDebugUnitTest assembleDebug lintDebug
+
+      - name: Validate merged debug manifest and APK permissions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, os, sys, xml.etree.ElementTree as ET
+
+          candidates = sorted(
+              glob.glob("android/app/build/intermediates/merged_manifest/debug/**/AndroidManifest.xml", recursive=True)
+              + glob.glob("android/app/build/intermediates/merged_manifests/debug/**/AndroidManifest.xml", recursive=True)
+          )
+          if not candidates:
+              print("::error title=MergedManifestMissing::No merged debug AndroidManifest.xml found.")
+              sys.exit(1)
+
+          manifest_path = candidates[0]
+          print(f"Inspecting merged manifest: {manifest_path}")
+          ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+          root = ET.parse(manifest_path).getroot()
+
+          perms = {}
+          summary_parts = []
+          for elem in root.findall("uses-permission"):
+              name = elem.attrib.get(ANDROID_NS + "name", "")
+              min_sdk = elem.attrib.get(ANDROID_NS + "minSdkVersion")
+              max_sdk = elem.attrib.get(ANDROID_NS + "maxSdkVersion")
+              flags = elem.attrib.get(ANDROID_NS + "usesPermissionFlags")
+              perms[name] = (min_sdk, max_sdk, flags)
+              attrs = []
+              if min_sdk: attrs.append(f"min={min_sdk}")
+              if max_sdk: attrs.append(f"max={max_sdk}")
+              if flags: attrs.append(f"flags={flags}")
+              summary_parts.append(name.replace("android.permission.", "") + (f"({','.join(attrs)})" if attrs else ""))
+              print(f"  - {name} minSdk={min_sdk} maxSdk={max_sdk} flags={flags}")
+
+          expected = {
+              "android.permission.ACCESS_WIFI_STATE": (None, None, None),
+              "android.permission.CHANGE_WIFI_STATE": (None, None, None),
+              "android.permission.BLUETOOTH": (None, "30", None),
+              "android.permission.BLUETOOTH_ADMIN": (None, "30", None),
+              "android.permission.ACCESS_COARSE_LOCATION": (None, "32", None),
+              "android.permission.ACCESS_FINE_LOCATION": ("29", "32", None),
+              "android.permission.BLUETOOTH_ADVERTISE": ("31", None, None),
+              "android.permission.BLUETOOTH_CONNECT": ("31", None, None),
+              "android.permission.BLUETOOTH_SCAN": ("31", None, "neverForLocation"),
+              "android.permission.NEARBY_WIFI_DEVICES": ("33", None, "neverForLocation"),
+          }
+
+          errors = []
+          for perm_name, exp in expected.items():
+              if perm_name not in perms:
+                  errors.append(f"Missing required permission: {perm_name}")
+                  continue
+              actual = perms[perm_name]
+              if actual != exp:
+                  errors.append(f"Unexpected attributes for {perm_name}: expected min/max/flags={exp}, got {actual}")
+
+          # Check forbidden permissions are absent
+          for bad in (
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MANAGE_EXTERNAL_STORAGE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+              "android.permission.ACCESS_LOCAL_NETWORK",
+          ):
+              if bad in perms:
+                  errors.append(f"Unexpected forbidden/deferred permission present: {bad}")
+
+          summary_line = ", ".join(summary_parts)
+          print(f"::notice title=Merged Manifest Permissions::{summary_line}")
+          if errors:
+              for e in errors:
+                  print(f"::error title=ManifestValidationFailed::{e}")
+              sys.exit(1)
+          print("Merged manifest permission validation PASSED.")
+          PY
+
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK" || { echo "::error title=ApkMissing::Debug APK not found at $APK"; exit 1; }
+          AAPT2="$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$AAPT2" ]; then
+            echo "=== aapt2 dump permissions ==="
+            APK_PERMS="$("$AAPT2" dump permissions "$APK")"
+            echo "$APK_PERMS"
+            echo "$APK_PERMS" | grep -E "uses-permission: name='android\.permission\.ACCESS_WIFI_STATE'$" || {
+              echo "::error title=ApkPermissionCheck::ACCESS_WIFI_STATE missing or restricted with maxSdkVersion in APK!"
+              exit 1
+            }
+            echo "$APK_PERMS" | grep -E "uses-permission: name='android\.permission\.CHANGE_WIFI_STATE'$" || {
+              echo "::error title=ApkPermissionCheck::CHANGE_WIFI_STATE missing or restricted with maxSdkVersion in APK!"
+              exit 1
+            }
+            COMPACT="$(echo "$APK_PERMS" | tr '\n' ' ' | cut -c1-1200)"
+            echo "::notice title=APK Permissions (aapt2)::$COMPACT"
+          else
+            echo "::warning title=Aapt2Missing::aapt2 not found; skipped binary APK permission dump."
+          fi
+
+      - name: Summarize test, lint, and APK results
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Android Prototype CI Summary"
+            echo ""
+            echo "### Debug APK"
+            if [ -d "android/app/build/outputs/apk/debug" ]; then
+              ls -lh android/app/build/outputs/apk/debug/
+            else
+              echo "No debug APK produced."
+            fi
+            echo ""
+            echo "### JUnit Results"
+            python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/TEST-*.xml"))
+          if not files:
+              print("No JUnit XML files found.")
+          else:
+              total_tests = total_fail = total_err = total_skip = 0
+              for f in files:
+                  root = ET.parse(f).getroot()
+                  name = root.attrib.get("name", f)
+                  tests = int(root.attrib.get("tests", 0))
+                  fail = int(root.attrib.get("failures", 0))
+                  err = int(root.attrib.get("errors", 0))
+                  skip = int(root.attrib.get("skipped", 0))
+                  total_tests += tests; total_fail += fail; total_err += err; total_skip += skip
+                  print(f"- `{name}`: {tests} run, {fail} failed, {err} errors, {skip} skipped")
+                  for tc in root.findall("testcase"):
+                      for bad in list(tc.findall("failure")) + list(tc.findall("error")):
+                          msg = (bad.attrib.get("message") or "").replace("\n", " ")[:300]
+                          sys.stdout.write(f"::error title=UnitTestFailed {tc.attrib.get('name')}::{name}.{tc.attrib.get('name')}: {msg}\n")
+              summary = f"Total: {total_tests} run, {total_tests - total_fail - total_err - total_skip} passed, {total_fail} failed, {total_err} errors, {total_skip} skipped"
+              print(f"\n**{summary}**")
+              print(f"::notice title=JUnit Summary::{summary}")
+          PY
+            echo ""
+            echo "### Lint Summary"
+            python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          path = "android/app/build/reports/lint-results-debug.xml"
+          if not os.path.exists(path):
+              print("No lint XML report found.")
+          else:
+              root = ET.parse(path).getroot()
+              issues = root.findall("issue")
+              counts = {}
+              id_counts = {}
+              for issue in issues:
+                  sev = issue.attrib.get("severity", "Unknown")
+                  counts[sev] = counts.get(sev, 0) + 1
+                  iid = issue.attrib.get("id", "Unknown")
+                  id_counts[iid] = id_counts.get(iid, 0) + 1
+              print(f"Counts by severity: {counts}")
+              print(f"Counts by ID: {id_counts}")
+              print(f"::notice title=Lint Summary::Counts by severity: {counts}; InlinedApi={id_counts.get('InlinedApi', 0)}; MonochromeLauncherIcon={id_counts.get('MonochromeLauncherIcon', 0)}")
+              for issue in issues:
+                  sev = issue.attrib.get("severity", "Unknown")
+                  if sev in ("Error", "Fatal", "Warning"):
+                      loc = issue.find("location")
+                      loc_str = f"{loc.attrib.get('file','')}:{loc.attrib.get('line','')}" if loc is not None else ""
+                      print(f"- [{sev}] `{issue.attrib.get('id')}`: {issue.attrib.get('message')} ({loc_str})")
+                      if sev in ("Error", "Fatal"):
+                          print(f"::error title=Lint {issue.attrib.get('id')}::{issue.attrib.get('message')} ({loc_str})")
+          PY
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug APK artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-prototype-debug-apk
+          path: android/app/build/outputs/apk/debug/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload Gradle wrapper artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-gradle-wrapper
+          path: |
+            android/gradlew
+            android/gradlew.bat
+            android/gradle/wrapper/gradle-wrapper.jar
+            android/gradle/wrapper/gradle-wrapper.properties
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload JUnit test results artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-junit-test-results
+          path: android/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload test and lint reports artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-test-and-lint-reports
+          path: android/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload merged debug manifest artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-merged-debug-manifest
+          path: android/app/build/intermediates/merged_manifests/debug/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  android-instrumented-tests:
+    name: Instrumented Runtime Tests (API 35 AOSP Emulator)
+    needs: android-build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses and install API 35 packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle (basic open-source caching)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Enable KVM group perms for emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm || true
+
+      - name: Run instrumented tests on API 35 AOSP emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: cd android && ./gradlew --no-daemon --stacktrace connectedDebugAndroidTest
+
+      - name: Summarize instrumented test results
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Android Instrumented Test Summary (API 35 AOSP)"
+            echo ""
+            python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("android/app/build/outputs/androidTest-results/connected/**/TEST-*.xml", recursive=True))
+          if not files:
+              print("No instrumented JUnit XML files found.")
+              print("::error title=InstrumentedTestSummary::No instrumented test XML results produced.")
+          else:
+              total_tests = total_fail = total_err = total_skip = 0
+              for f in files:
+                  root = ET.parse(f).getroot()
+                  name = root.attrib.get("name", f)
+                  tests = int(root.attrib.get("tests", 0))
+                  fail = int(root.attrib.get("failures", 0))
+                  err = int(root.attrib.get("errors", 0))
+                  skip = int(root.attrib.get("skipped", 0))
+                  total_tests += tests; total_fail += fail; total_err += err; total_skip += skip
+                  print(f"- `{name}`: {tests} run, {fail} failed, {err} errors, {skip} skipped")
+                  for tc in root.findall("testcase"):
+                      for bad in list(tc.findall("failure")) + list(tc.findall("error")):
+                          msg = (bad.attrib.get("message") or "").replace("\n", " ")[:300]
+                          sys.stdout.write(f"::error title=AndroidTestFailed {tc.attrib.get('name')}::{tc.attrib.get('classname')}.{tc.attrib.get('name')}: {msg}\n")
+              summary = f"Total: {total_tests} run, {total_tests - total_fail - total_err - total_skip} passed, {total_fail} failed, {total_err} errors, {total_skip} skipped"
+              print(f"\n**{summary}**")
+              print(f"::notice title=Instrumented Test Summary::{summary}")
+          PY
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload instrumented test results artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-instrumented-test-results
+          path: |
+            android/app/build/outputs/androidTest-results/
+            android/app/build/reports/androidTests/
+          if-no-files-found: ignore
+          retention-days: 14

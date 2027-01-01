@@ -1,10 +1,61 @@
 # Status
 
-- **Current phase:** Phase 0 — foundation and architecture
-- **Current task:** Task 1 — repository foundation and documentation
-- **Completed:** Repository inspected (`main`, MIT `LICENSE` only). Foundation folders and documents created and checked. No application features implemented.
-- **In progress:** None. Waiting for ChatGPT review of Task 1.
-- **Blockers:** None for documentation. Stack, pairing protocol, and Windows nearby connectivity are still open.
-- **Important risks:** Android and Windows connectivity differ by version and hardware. Nearby Connections depends on Google Play services. Remote access needs internet. A powered-off device cannot take live commands.
-- **Next task:** Founder sends this report to ChatGPT only. Do not start implementation, and do not assign Claude or Gemini, until that review says so.
-- **Last updated:** 2026-12-27
+- **Current phase:** Phase 1 foundations, temporary-session hardening & consolidated design review — **PR #1 open & unmerged**
+- **Current task:** Task 3.3H — Documentation synchronization after founder-reported physical-device testing and temporary-session disconnect error-banner cleanup (`6c8c68a`, `8f788cf`)
+- **Inspected repository baseline:** Branch `feat/android-nearby-prototype`, commit `8f788cfecfacf5173232e6b6eefeaf2480572ad5` (**32 commits ahead of `origin/main`, 0 behind**). **PR #1 is open and has NOT been merged.**
+- **Completed:**
+  - Task 3.0–3.1E Android Nearby Connections prototype (`feat/android-nearby-prototype`).
+  - Real-device `8032` fix (`2814ba4`, CI run `52274896702`).
+  - Task 3.3B-1/3.3B-2 identity & storage foundations (`755589f`, CI run `52297814408`).
+  - Task 3.3B-D P-256/SQLite hardening + API 35 AOSP emulator CI (`d5d9ade`, CI run `52300554285`: 43/43 JVM tests, 2/2 emulator instrumentation tests, 0 lint errors, 34 warnings).
+  - Task 3.3C local device identity integration (`0290465`, CI run [52319876574](https://github.com/Prem759-0/Project-link/actions/runs/52319876574): 54/54 JVM tests, 3/3 API 35 emulator instrumentation tests, 0 lint errors, 34 warnings).
+  - Task 3.3D milestone-based testing policy (`5cfee56`, CI run [52334581988](https://github.com/Prem759-0/Project-link/actions/runs/52334581988): success).
+  - Task 3.3E temporary session reliability & state-machine hardening (`4bfbdfc`, CI run [52338246501](https://github.com/Prem759-0/Project-link/actions/runs/52338246501): 63/63 JVM tests, 3/3 API 35 emulator tests, 0 lint errors, 34 warnings).
+  - Task 3.3E.1 `PING`/`PONG` v2 correlation & connection race fixes (`f94b91c8ec9d5468c53303c1c3e3689c4257a748`, CI runs [52341365421](https://github.com/Prem759-0/Project-link/actions/runs/52341365421) and [52341374854](https://github.com/Prem759-0/Project-link/actions/runs/52341374854): 67/67 JVM tests, 3/3 API 35 emulator tests, 0 lint errors, 34 warnings).
+  - Task 3.3E.2 documentation synchronization (`937c073`) and Task 3.3E.3 accuracy audit (`3d1e579`).
+  - Task 3.3G design iterations through **Task 3.3G.3.12 / Revision 3.3.12 — Final Documentation Consolidation** (`772b7fe` → `a70f813c862af86ffd5696b0c1c3c646a5869262`): removed the proposed Schema v2 `pending_trust_ops` journal architecture (superseded) and simplified `CANCEL_PAIRING`, `FORGET_PEER`, and `REVOKE_PEER` to three independent single atomic `BEGIN IMMEDIATE` (`SQLiteDatabase.beginTransactionNonExclusive()`) transactions directly on existing Schema v1 `trusted_peers` with in-transaction canonical NIST P-256 SPKI + `SHA-256` verification. **Status remains `PROPOSED — NOT YET SECURITY-APPROVED` (final documentation freeze awaiting independent review).**
+  - **Temporary session disconnect UI-state cleanup (`6c8c68a` + `8f788cf`):**
+    - Cleared stale transient active-session error banners (`errorMessage`, e.g., `"Payload transfer failure."`) when `TransportEvent.Disconnected` terminates the session (`activeSessionErrorMessage` tracking in `PrototypeViewModel.kt`).
+    - Preserved actual failure/cancellation entries (`isError = true`) in `sessionLog` and displayed the accurate disconnected `statusMessage`.
+    - Preserved unrelated important errors (`TransportEvent.ErrorOccurred`, `PermissionStatus.Denied`, `TransportAvailability.Unavailable`, etc.).
+    - Never reports a failed payload as successful; `8f788cf` fixed a variable-shadowing compile error (`val message` → `val errMsg`) inside the `PrototypeMessage.Ping` reply failure handler.
+    - Added **5 regression unit tests** in `PrototypeViewModelTest.kt`.
+    - **Automated CI verified on `8f788cf`:**
+      - Push CI run: [52830843634](https://github.com/Prem759-0/Project-link/actions/runs/52830843634) (**success**, both jobs).
+      - PR CI run: [52830851400](https://github.com/Prem759-0/Project-link/actions/runs/52830851400) (**success**, both jobs).
+      - **72/72 JVM tests passed** (0 failed, 0 errors, 0 skipped; up from 67/67).
+      - **3/3 API 35 AOSP emulator instrumentation tests passed** (0 failed, 0 errors, 0 skipped).
+      - **`lintDebug`:** **0 errors, 34 warnings**.
+      - **Merged-manifest and `aapt2` APK permission validation:** **passed**.
+      - *(Superseded initial CI attempt on `6c8c68a` — runs `52830206414` / `52830221968` — caught the variable-shadowing compile error fixed in `8f788cf`.)*
+- **Wire protocol status (`LINKPROTO` v2 in current codebase):** Current `PingPongProtocol.kt` implements **`LINKPROTO` v2** (`VERSION = 2`) with 16-character lowercase hex `sessionId` correlation, explicit protocol versioning, and strict timestamp matching. **`LINKPROTO` v1 and v2 debug APKs are incompatible** — both phones must run the same protocol version during physical testing.
+- **Not implemented / NOT approved:** Permanent trusted-device pairing, QR pairing/scanning, `0x07 PAIR_ACTIVE_COMMIT_ACK`, TLS 1.3 encrypted transport, `Payload.Type.STREAM` support, `insertActivePeer`, atomic `CANCEL_PAIRING`/`FORGET_PEER`/`REVOKE_PEER`, binary `cap_list`, trusted reconnect, directional capability enforcement, end-to-end encrypted data channels, and file transfer are **not implemented**. Revision 3.3.12 (`docs/PERSISTENT_TRUSTED_PAIRING_DESIGN.md`) remains **`PROPOSED — NOT YET SECURITY-APPROVED`**.
+- **Testing policy (founder-approved):**
+  - GitHub Actions runs automated Android build, unit tests, lint, merged-manifest/`aapt2` checks, and API 35 AOSP emulator instrumentation tests after Android code changes.
+  - Physical-device testing is performed at **planned milestone acceptance checkpoints** rather than after every individual development task.
+  - APK artifacts remain available in GitHub Actions for planned milestone testing.
+- **Founder-reported physical-device evidence (distinct from automated CI — NOT independently verified):**
+  - **Earlier two-phone test (`LINKPROTO` v1 build, prior to `f94b91c`):** Both phones connected, matched authentication digits **`7442`**, and exchanged `PING`/`PONG` in both directions. Temporary `PING`/`PONG` sessions do **not** create trusted-device relationships.
+  - **Later three founder-supplied real-device screenshots (Task 3.3C `0290465` or newer; exact APK commit SHA / `LINKPROTO` version NOT established):** Both phones reportedly showed reused existing local identities (`TEE` security level), Play Services and Nearby permissions available, an established temporary session, repeated `PONG` responses through `PONG #17`, and a subsequent payload failure/disconnection while `PING #18` was in flight, after which Home continued displaying the stale red `"Payload transfer failure"` banner. That stale banner was subsequently fixed in code (`6c8c68a` + `8f788cf`) and covered by automated JVM unit tests. **Because the exact APK commit SHA / wire version (`LINKPROTO` v1 vs. v2) in the screenshots is not independently established from repository evidence, `LINKPROTO` v2 physical-device verification is NOT claimed.**
+- **Pending physical-device milestone checks (remain `PENDING` until explicitly completed at a planned acceptance checkpoint):**
+  - Offline / airplane-mode-only operation.
+  - Rejection on each device.
+  - Disconnect/reconnect reliability **after the `8f788cf` fix**.
+  - Physical-device local identity persistence *(founder-supplied screenshots reportedly showed `TEE` identity reuse on two phones, but full milestone acceptance verification incl. D2D migration and non-TEE devices remains `PENDING`)*.
+  - Radio-off recovery.
+  - Keystore security-level reporting across diverse hardware (`STRONGBOX`, `TEE`, `HARDWARE_BACKED_UNKNOWN` on API 26–30, or `SOFTWARE`).
+  - Device-to-device (D2D) backup migration behavior.
+  - API 26–28 BLE fallback 36-byte `"LK1:"` advertisement test (`P12`, future).
+- **Blockers (all remain OPEN):**
+  - **`F-08`:** Pre-auth identity leak / Responder SPKI correlation risk (`CA-11`/`CA-16`).
+  - **`U-1` (Hard Blocker):** Channel-binding standard (`getRawAuthenticationToken()` undocumented contract vs. Option B `TLS 1.3 encrypted transport + channel-bound app-layer device auth` via **RFC 9846** + **RFC 9266** `EXPORTER-Channel-Binding`, TLS 1.2 excluded).
+  - **`U-5` (Hard Blocker for pairing implementation):** Approve `insertActivePeer`, the three single-transaction `IMMEDIATE` (`beginTransactionNonExclusive()`) operations (`CANCEL_PAIRING`, `FORGET_PEER`, `REVOKE_PEER`) on existing Schema v1 `trusted_peers`, in-transaction SPKI verification, honest outcomes, targeted corrupt-record recovery limitation, `0x04`/`0x05` v2 `flow_b_rendezvous_token`, `0x07`, and legacy `PENDING` discard UX.
+  - **`U-9` (Blocker for Windows channel-binding implementation):** `.NET` `dotnet/runtime#112529` (unreleased) + Windows Schannel `cbLabel = 25` RFC 9266 parity.
+  - **`U-10` (Hard Gate before data features):** End-to-end encrypted data channel required before any file, screen, clipboard, or remote-control payloads across Nearby, LAN, and Windows/remote transports.
+- **Important risks:** Physical-device milestone checks above remain `PENDING`; `LINKPROTO` v1/v2 APKs are mutually incompatible; Nearby `getRawAuthenticationToken()` lacks documented min-length/entropy guarantees; stock Android `SSLEngines.exportKeyingMaterial` requires API 31+ (project minSdk is 26); Windows Schannel TLS 1.3 RFC 9266 parity vs. Conscrypt/OpenSSL is unverified; `.NET` `SslStream.ExportKeyingMaterial` (`dotnet/runtime#112529`) is `open` / `api-approved` / milestone `Future` and **not released**; `NearbyConnectionsAdapter.kt` is `BYTES`-only (no `STREAM`, not multiplexed TLS, not TLS-ready); Windows nearby transport and Play-Services-free fallback remain unverified; powered-off devices cannot receive live commands or instant revocation.
+- **Next steps:**
+  1. **Independent review (ChatGPT & Claude Account 1)** of consolidated **Revision 3.3.12** (`docs/PERSISTENT_TRUSTED_PAIRING_DESIGN.md`) and open blockers (`F-08`, `U-1`, `U-5`, `U-9`, `U-10`).
+  2. Decide whether to evaluate an isolated Option B (RFC 9846 TLS 1.3 + RFC 9266) parity spike before authorizing pairing implementation.
+  3. Planned two-phone physical-device acceptance testing using matching `LINKPROTO` v2 CI APK artifacts from `8f788cf` (or newer), covering all `PENDING` checks above including disconnect/reconnect after the error-banner fix.
+  4. PR #1 final review (PR #1 remains **open and unmerged**).
+- **Last updated:** 2026-12-31

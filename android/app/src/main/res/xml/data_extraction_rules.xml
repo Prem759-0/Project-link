@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Android 12+ (API 31+) data extraction rules for Project LINK.
+    Explicitly excludes credential-protected AND device-protected storage domains,
+    no_backup/ (where project_link_trust.db and its WAL/SHM sidecars live), and
+    explicit database/WAL/SHM paths from both cloud backup and device-to-device transfers.
+    Real device-to-device migration testing is still required to confirm runtime behavior.
+-->
+<data-extraction-rules>
+    <cloud-backup disableIfNoEncryptionCapabilities="true">
+        <exclude domain="database" path="." />
+        <exclude domain="database" path="project_link_trust.db" />
+        <exclude domain="database" path="project_link_trust.db-wal" />
+        <exclude domain="database" path="project_link_trust.db-shm" />
+        <exclude domain="file" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="root" path="no_backup" />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_sharedpref" path="." />
+        <exclude domain="device_root" path="no_backup" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="database" path="." />
+        <exclude domain="database" path="project_link_trust.db" />
+        <exclude domain="database" path="project_link_trust.db-wal" />
+        <exclude domain="database" path="project_link_trust.db-shm" />
+        <exclude domain="file" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="root" path="no_backup" />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_sharedpref" path="." />
+        <exclude domain="device_root" path="no_backup" />
+    </device-transfer>
+</data-extraction-rules>

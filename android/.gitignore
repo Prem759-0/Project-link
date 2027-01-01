@@ -1,0 +1,12 @@
+# Project LINK Android prototype local ignores
+*.iml
+.gradle/
+/local.properties
+/.idea/
+/captures/
+.externalNativeBuild/
+.cxx/
+build/
+app/build/
+*.keystore
+*.jks
